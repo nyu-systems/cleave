@@ -11,6 +11,7 @@ from .ops import (
     Exp,
     MaskedDiv,
     Matmul,
+    Max,
     ReduceMax,
     Mul,
     RSqrt,
@@ -156,6 +157,7 @@ AXIS_MAP = {
     Mul: "binary",
     Div: "binary",
     MaskedDiv: "binary",
+    Max: "binary",
     Exp: "identity",
     RSqrt: "identity",
     Sqrt: "identity",
@@ -401,16 +403,19 @@ def build_output_axis_provenance(ordered_nodes):
     return provenance
 
 
-def build_reduction_axis_provenance(ordered_nodes, output_axis_provenance):
-    reduction_axis_provenance = {}
+def build_reduction_operand_provenance(ordered_nodes, output_axis_provenance):
+    """``{reduction: [{operand index: tokens}, ...]}``, one dict per reduction axis: the
+    source dims each operand is walked along by that axis. A contraction walks both of its
+    operands along its axis, each along a dim of its own."""
+    provenance = {}
     for node in ordered_nodes:
         if node.reduction_block is None or not node.raxis:
             continue
 
         stmt = match_statement(node, node.reduction_block)
-        axis_tokens = [set() for _ in node.raxis]
+        axis_tokens = [{} for _ in node.raxis]
         if stmt is None:
-            reduction_axis_provenance[node] = axis_tokens
+            provenance[node] = axis_tokens
             continue
 
         reduction_input_buffers = node.block_analyzer.get_input_buffers(
@@ -430,7 +435,7 @@ def build_reduction_axis_provenance(ordered_nodes, output_axis_provenance):
                         if src_dim < 0 or src_dim >= len(src_shape):
                             continue
                         if expr_uses_var(expr, raxis.var):
-                            axis_tokens[ax_id].update(
+                            axis_tokens[ax_id].setdefault(edge.dst_id, set()).update(
                                 get_output_axis_tokens(
                                     output_axis_provenance,
                                     edge.src_node,
@@ -438,9 +443,21 @@ def build_reduction_axis_provenance(ordered_nodes, output_axis_provenance):
                                     src_dim,
                                 )
                             )
-        reduction_axis_provenance[node] = axis_tokens
+        provenance[node] = axis_tokens
 
-    return reduction_axis_provenance
+    return provenance
+
+
+def build_reduction_axis_provenance(ordered_nodes, output_axis_provenance, operands=None):
+    """``{reduction: [tokens, ...]}``, one set per reduction axis: the source dims the axis
+    runs over, through any operand (``operands``:
+    :func:`build_reduction_operand_provenance` of the same nodes, where the caller has it)."""
+    if operands is None:
+        operands = build_reduction_operand_provenance(ordered_nodes, output_axis_provenance)
+    return {
+        node: [set().union(*by_operand.values()) for by_operand in axes]
+        for node, axes in operands.items()
+    }
 
 
 @dataclass(frozen=True)

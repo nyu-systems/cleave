@@ -263,10 +263,17 @@ def _locate(tier, owner, full, record, flat_graph=None):
             if outside:
                 raise _refused(full, f"{node.name}, computed from it per iteration, is read "
                                      f"by {outside} outside {where}")
-    for factor in rules.values():  # every repair has tile ops
+    # Every update is one a loop keeps in place: the state's own op on its old value and
+    # its tile, and for a state under the full-extent value one multiplication first.
+    for state in (full, *under):
+        update, factor = record.update(state.name), rules.get(state.name)
+        if factor is None and not accumulates(update, getattr(type(state), "combine", None)):
+            raise _refused(full, f"the update of {state.name}, {show(update)}, is not its own "
+                                 "op on its old value and its tile, with or without one "
+                                 "multiplication first; the loop cannot keep it in place")
         if factor is None:
             continue
-        try:
+        try:  # every factor has tile ops
             check_expression(factor, stem=full.name)
         except ValueError as e:
             raise RepairRefused(str(e)) from e

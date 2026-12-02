@@ -33,11 +33,14 @@ def search_tiling(
     its dim (``schedule.conflicts``) -- has a kernel only once it is repaired. ``repair``
     is asked about every candidate of a graph that can have such a conflict: it attaches
     the repairs of the candidate's conflicts (``TileDict.repairs``) and says whether the
-    candidate stays. Without ``repair``, the tilings with a conflict are left out."""
+    candidate stays; a candidate whose tile maps disagree whatever is carried
+    (``TileDict.unresolved``) is handed to it as well, to be turned down with that reason.
+    Without ``repair``, the tilings with a conflict are left out. ``accept`` is asked
+    first."""
     return _policy(main_graph, force_fusion).emit_config(topk, accept=accept, repair=repair)
 
 
 def probe_conflicts(main_graph: Graph) -> tuple:
-    """The conflicts (``schedule.conflicts.TileConflict``) of the tiling the search of
-    ``main_graph`` starts from: what its loops would have to carry."""
+    """The conflicts (``schedule.conflicts.TileConflict``) of the finest tiling of
+    ``main_graph``, every reduction one element a step: what its loops have to carry."""
     return _policy(main_graph).probe_conflicts()

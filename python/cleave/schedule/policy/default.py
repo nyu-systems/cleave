@@ -11,6 +11,7 @@ from ...core.errors import ScheduleRejected
 from ...ir.analysis import (
     build_output_axis_provenance,
     build_reduction_axis_provenance,
+    build_reduction_operand_provenance,
     find_orthogonal_reduction_groups,
     get_output_axis_tokens,
 )
@@ -101,8 +102,12 @@ class DefaultPolicy:
 
         # pre-compute reduction-axis provenance once and reuse during tile evaluation.
         self.output_axis_provenance = build_output_axis_provenance(self.ordered_nodes)
-        self.reduction_axis_provenance = build_reduction_axis_provenance(
+        self.reduction_operand_provenance = build_reduction_operand_provenance(
             self.ordered_nodes, self.output_axis_provenance
+        )
+        self.reduction_axis_provenance = build_reduction_axis_provenance(
+            self.ordered_nodes, self.output_axis_provenance,
+            self.reduction_operand_provenance,
         )
         (
             self.reduction_axis_overlap_pairs,
@@ -1023,17 +1028,21 @@ class DefaultPolicy:
         return steps, conflicts, carried, unresolved_asks(asks)
 
     def probe_conflicts(self) -> tuple:
-        """The conflicts of the tiling the walk starts from: every reduction at its
-        smallest step, the ones the steps algorithm holds whole at their extent. What a
-        loop over a dim would have to carry, asked before any tiling is searched (a split
-        built from the loop state, ``pipeline.plans.state_pair``)."""
-        base_tile = self.get_base_tile()
-        if base_tile is None:
-            return ()
-        base = self._start_siblings_together(
-            {node: self._assign_reduce_step(node) for node in self.ordered_nodes}
-        )
-        return self._resolve(base_tile, base)[1]
+        """The conflicts of the finest tiling there is: one output element a block, every
+        reduction one element a step, the ones the steps algorithm holds whole at their
+        extent. What a loop over a dim has to carry, whatever tilings the graph's own
+        extents leave it (a row that one step holds is never walked, and a split of it
+        is): asked before any tiling is searched (a split built from the loop state,
+        ``pipeline.plans.state_pair``)."""
+        tile = [1] * len(self._get_visible_output_shape(self.canonical_output_node))
+        finest = {}
+        for node in self.ordered_nodes:
+            held = self._full_extent_reduction_axis_ids.get(node, set())
+            finest[node] = {} if node.reduction_block is None else {
+                ax.var.name: int(ax.dom.extent) if ax_id in held else 1
+                for ax_id, ax in enumerate(node.raxis)
+            }
+        return self._resolve(tile, finest)[1]
 
     def _absorbed_conflict(self, rstep_map, carried=None):
         """Why ``apply_tiling`` would refuse ``rstep_map`` over an absorbed axis, or None."""
@@ -1082,9 +1091,9 @@ class DefaultPolicy:
         the kernel's from them, pinning the absorbed axes itself.
         """
         if state.unresolved:
-            cand = copy.copy(state)
-            cand.valid = False
-            return cand
+            # Its tile maps still disagree: it has no kernel. It stays a candidate so that
+            # whoever is asked for its repair can say why it has none (``emit_config``).
+            return state
         kernel_rstep_map = self._kernel_rstep_map(state.rstep_map, state.carried)
         if kernel_rstep_map is state.rstep_map:
             return state
@@ -1329,6 +1338,50 @@ class DefaultPolicy:
         sorted_tiles = sorted(visited_tiles, key=lambda td: prio(td))
         return sorted_tiles
 
+    def _one_per_kernel(self, candidates):
+        """``candidates`` (ranked) without the ones that repeat a kernel by the step of a
+        reduction under one that is held whole.
+
+        The steps algorithm offers such a reduction every step
+        (``get_node_reduce_step_candidates``). Where another loop absorbs it, the kernel
+        holds it whole whatever step it was given (``_kernel_rstep_map``): all of those
+        steps are one kernel, rated once (``_rate_kernel``) and ranked together, ahead of
+        every other kernel (the sum over the queries of a softmax over them, inside the
+        loop of the matmul that follows: seven tilings a kernel). One of them stays, in
+        the first one's place: the one whose steps are the kernel's own if the walk came
+        by it, else the first.
+
+        A candidate whose tile maps still disagree has no kernel and is left alone. (The
+        candidates of an accumulation assignment are rated at face value, not as a kernel,
+        and do not come by here.)
+        """
+        under = {desc for (_anc, desc) in self.reduction_axis_overlap_pairs}
+        if not under:
+            return candidates
+        kept, slots = [], {}
+        for cand in candidates:
+            if cand.unresolved:
+                kept.append(cand)
+                continue
+            kernel = self._kernel_rstep_map(cand.rstep_map, cand.carried)
+            key = (
+                tuple(cand.output_tile),
+                cand.conflicts,
+                tuple(
+                    (node.name, tuple((kernel if node in under else cand.rstep_map)[node].items()))
+                    for node in cand.rstep_map
+                ),
+            )
+            own = all(cand.rstep_map[node] == kernel[node] for node in under)
+            slot = slots.get(key)
+            if slot is None:
+                slots[key] = (len(kept), own)
+                kept.append(cand)
+            elif own and not slot[1]:
+                kept[slot[0]] = cand
+                slots[key] = (slot[0], True)
+        return kept
+
     def _start_siblings_together(self, base_iter_map):
         """``base_iter_map`` with the reductions that share an axis started at one step.
 
@@ -1420,8 +1473,10 @@ class DefaultPolicy:
         """The top ``topk`` candidates. ``repair`` is asked about every candidate of a graph
         in which the steps algorithm holds a reduction whole: it gives a candidate whose
         tile maps had conflicts their repair (``TileDict.repairs``) and says whether the
-        candidate stays. Without one, a candidate with a conflict has no kernel and is
-        dropped. ``accept`` drops candidates too; both before the cut."""
+        candidate stays (a candidate whose tile maps still disagree, ``unresolved``, is
+        handed over too: it has no kernel, and the answer says why). Without one, a
+        candidate with a conflict has no kernel and is dropped. ``accept`` drops
+        candidates too, first; both before the cut."""
         if self.reduction_groups:
             smem_tile_candidates = self._propose_assignment_tiles()
         else:
@@ -1430,16 +1485,16 @@ class DefaultPolicy:
                 return []
             smem_tile_candidates = self.propose_iterative_tiles(base_tile)
             # Filtered here, not marked invalid: the tile walk still passes through such tiles.
-            smem_tile_candidates = [
+            smem_tile_candidates = self._one_per_kernel([
                 c for c in smem_tile_candidates if not self._reads_placeholder_unevenly(c)
-            ]
+            ])
         smem_tile_candidates = self.get_num_threads(smem_tile_candidates)
+        if accept is not None:
+            smem_tile_candidates = [c for c in smem_tile_candidates if accept(c)]
         if repair is None:
             smem_tile_candidates = [c for c in smem_tile_candidates if not c.conflicts]
         elif self._full_extent_reduction_axis_ids:
             smem_tile_candidates = [c for c in smem_tile_candidates if repair(c)]
-        if accept is not None:
-            smem_tile_candidates = [c for c in smem_tile_candidates if accept(c)]
 
         return smem_tile_candidates[:topk]
 

@@ -204,9 +204,9 @@ def state_pair(graph: SearchedGraph, ir, split_factor: int) -> list:
 def _repairs_over(graph: SearchedGraph, ir, dim: str) -> tuple:
     """``(repairs, refusals)`` of the loops of ``ir`` over the program's dim ``dim`` (the
     symbol of the searched structure at that dim's place in the program's inputs): the
-    conflicts of the tiling the search starts from (``schedule.search.probe_conflicts``)
-    that walk that dim, each with the repair the second pass finds for it (a ``Repair``)
-    or, in ``refusals``, the reason it has none."""
+    conflicts of the finest tiling (``schedule.search.probe_conflicts``) that walk that
+    dim, each with the repair the second pass finds for it (a ``Repair``) or, in
+    ``refusals``, the reason it has none."""
     from ..frontend.tensor import Dim
     from ..schedule.search import probe_conflicts
     from .update.engine import looped_dim
@@ -214,8 +214,8 @@ def _repairs_over(graph: SearchedGraph, ir, dim: str) -> tuple:
 
     try:
         conflicts = probe_conflicts(ir)
-    except (ScheduleRejected, NotImplementedError):
-        conflicts = ()
+    except (ScheduleRejected, NotImplementedError) as e:
+        return [], f"{type(e).__name__}: {e}"
     if not conflicts:
         return [], ""
     inputs = [op for op in graph.structure if op["op_type"] == "kn_input_op"]
@@ -390,6 +390,9 @@ def _search(ir_graph, topk: int, force: bool, hints: dict | None,
     reasons = Counter()
 
     def repair(cand) -> bool:
+        if cand.unresolved:  # its tile maps disagree whatever is carried: no kernel
+            reasons[reason_key(cand.unresolved)] += 1
+            return False
         repairs = {}
         for conflict in cand.conflicts:
             found = repair_of(ir_graph, conflict)

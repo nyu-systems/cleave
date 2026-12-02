@@ -1,4 +1,4 @@
-"""Search-derived update rules for reduction conflicts, tested in the first pass's field.
+"""Searched updates for the conflicts of a tiling, tested in the first pass's field.
 
 ``derive`` is called by ``pipeline.plans`` for a conflict a proposed tiling has
 (``schedule.conflicts``: a reduction held whole against a loop that walks its dim, read off
@@ -42,7 +42,7 @@ from ...ir.update_rule import conflict_key
 _DERIVED: dict = {}
 
 
-def derive(flat_graph, obstacle, recipe):
+def derive(flat_graph, conflict, recipe):
     """The ``Derivation`` for one conflict of ``flat_graph`` (``update_rule.Conflict``), made
     at most once per loop structure (a refusal: once per loop structure and recipe);
     ``recipe`` builds the graph again at other extents."""
@@ -52,17 +52,17 @@ def derive(flat_graph, obstacle, recipe):
 
     t0 = time.perf_counter()
     try:
-        key = conflict_key(flat_graph, obstacle.full, tuple(obstacle.loops))
+        key = conflict_key(flat_graph, conflict.full, tuple(conflict.loops))
         if key in _DERIVED:
             return _DERIVED[key]
         mine = recipe.key
         if (key, mine) in _DERIVED:
             return _DERIVED[(key, mine)]
-        found = store.load(key, flat_graph, obstacle, recipe)
+        found = store.load(key, flat_graph, conflict, recipe)
         if found is None:
-            found = store.load(key, flat_graph, obstacle, recipe, recipe_key=mine)
+            found = store.load(key, flat_graph, conflict, recipe, recipe_key=mine)
         if found is None:
-            found = run(flat_graph, obstacle, recipe, key=key)
+            found = run(flat_graph, conflict, recipe, key=key)
             store.save(found)
             found = found.light()
         else:
@@ -70,7 +70,7 @@ def derive(flat_graph, obstacle, recipe):
     except Exception as e:  # noqa: BLE001 - never out of the tiling search: no repair
         from .engine import Derivation
 
-        return Derivation("", obstacle.full, tuple(obstacle.loops), refused=bug(e), bug=True,
+        return Derivation("", conflict.full, tuple(conflict.loops), refused=bug(e), bug=True,
                           seconds=time.perf_counter() - t0)
     if not found.bug:
         _DERIVED[(key, found.recipe_key) if found.recipe_key else key] = found
