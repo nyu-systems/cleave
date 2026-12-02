@@ -1,8 +1,9 @@
 """``cleave.lower.state_split``: a split pair built from the loop state (CPU only).
 
-Nothing in the pipeline calls the module yet. These tests hold its two builders to the one
-thing they promise: the partial of every split, handed to the combine, is the solo graph --
-at the level of the torch reference, on normal and adversarial logits.
+``pipeline.plans.state_pair`` builds a pair with the module's two builders, from the repair
+of the loop over the split dim (``plans._repairs_over``). These tests hold the builders to
+the one thing they promise: the partial of every split, handed to the combine, is the solo
+graph -- at the level of the torch reference, on normal and adversarial logits.
 """
 
 import functools
@@ -24,7 +25,7 @@ from cleave.lower.state_split import (
     op_indices,
     partial_structure,
 )
-from cleave.pipeline.plans import lower
+from cleave.pipeline.plans import _repairs_over, lower
 from cleave.runtime.reference import execute, make_inputs, output_order, placeholder_order
 from cleave.runtime.validate import compare_outputs
 from tests._tolerances import tolerance_for
@@ -36,12 +37,21 @@ SHAPES = dict(H=4, SQ=8, SKV=256, D=16)
 
 @functools.lru_cache(maxsize=None)
 def solo():
-    """``(searched flash graph, its lowered IR, full-extent node name, record)``."""
+    """``(searched flash graph, its lowered IR, full-extent node name, repair)``: the state
+    of the loop over the keys is the conflict a tiling that walks them shows, with the
+    repair the second pass finds for it (what ``plans.state_pair`` builds a pair from)."""
     program = trace(attention, SHAPES, cl.f16)
     graph = flash(P.superoptimize(program, P.SuperoptConfig(max_ops=11, cache=False)))
     (ir,) = lower(graph)
-    (full,) = [n for n in ir.nodes if getattr(n, "streaming", None) is not None]
-    return graph, ir, full.name, full.streaming
+    served, refusals = _repairs_over(graph, ir, "SKV")
+    assert not refusals, refusals
+    (record,) = served
+    return graph, ir, record.full, record
+
+
+def rules_of(record) -> tuple:
+    """``((accumulator, factor), ...)``: what the combine applies to each split's state."""
+    return tuple(record.factors().items())
 
 
 def test_search_the_state_is_found_by_structure_index():
@@ -82,7 +92,9 @@ def test_search_partial_then_combine_is_the_solo_graph(split_factor, monkeypatch
     monkeypatch.delenv("CLEAVE_VALIDATION_LOG", raising=False)
     graph, ir, full, record = solo()
     full_op, acc_ops = op_indices(ir, full, record.loops)
-    assert dict(record.rules) == {acc: FACTOR for acc in record.loops}
+    assert record.update(full) == ("max", "a", "r")
+    assert dict(rules_of(record)) == {acc: FACTOR for acc in record.loops}
+    before = signature(ir, dtypes=True)
 
     partial = lower_partial(graph, full_op, acc_ops, split_factor)
     outs = output_order(partial)
@@ -100,7 +112,7 @@ def test_search_partial_then_combine_is_the_solo_graph(split_factor, monkeypatch
     (own_max,) = [n for n in partial.nodes if type(n) is ReduceMax]
     assert own_max.get_shape()[1] == split_factor  # the max of its OWN split
 
-    combine = combine_graph(ir, full, record.rules, split_factor, split_pos=1,
+    combine = combine_graph(ir, full, rules_of(record), split_factor, split_pos=1,
                             out_dtype=graph.dtype)
     # the two sides of the cut carry the same tensors
     placeholders = [n for n in combine.nodes if n.is_placeholder()]
@@ -112,7 +124,7 @@ def test_search_partial_then_combine_is_the_solo_graph(split_factor, monkeypatch
     merged = next(n for n in combine.nodes if n.name == "state_max")
     assert type(merged) is ReduceMax and merged.flat_axis == 1
     # the solo graph is left as it was
-    assert by_name[full].streaming is record
+    assert signature(ir, dtypes=True) == before
     assert "state_max" not in {n.name for n in ir.nodes}
 
     tolerance = tolerance_for("exact_split_attention")[""]

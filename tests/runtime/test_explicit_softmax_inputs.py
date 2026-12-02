@@ -213,15 +213,21 @@ def test_search_logits_of_the_split_combine_are_its_maxes():
     """The combine of a split built from the loop state reads the max of every split as an
     input; its exp reads ``m_i - max_i m_i``: its logits are that input, along the split
     axis, and all six cases apply to the combine alone."""
+    from cleave.ir.update_rule import Repair
     from cleave.lower.state_split import combine_graph
+    from cleave.pipeline.plans import repair_of
+    from cleave.schedule.search import probe_conflicts
 
     from tests.update._attention import attention, flash
 
     program = trace(attention, dict(H=4, SQ=8, SKV=256, D=16), cl.f16)
     graph = flash(P.superoptimize(program, P.SuperoptConfig(max_ops=11, cache=False)))
     (ir,) = lower(graph)
-    (full,) = [n for n in ir.nodes if getattr(n, "streaming", None) is not None]
-    combine = combine_graph(ir, full.name, full.streaming.rules, 4, split_pos=1,
+    # the one conflict of a loop over the keys (the row max), with the second pass's repair
+    (conflict,) = probe_conflicts(ir)
+    repair = repair_of(ir, conflict)
+    assert isinstance(repair, Repair), repair
+    combine = combine_graph(ir, repair.full, tuple(repair.factors().items()), 4, split_pos=1,
                             out_dtype=graph.dtype)
     found = logit_inputs(combine)
     assert len(found) == 1

@@ -10,7 +10,7 @@ not exposed; a slice that is multiplied into the softmax's output is used last b
 over the softmax axis, behind the running max and the repair, and is (measured on the
 hand-derived pass's split combine: columns 24 and up of every row came from a later
 iteration's partials). The assembly makes such a loop a plain one
-(``streaming._weighted_slices``), as the hand-derived pass did.
+(``repair._weighted_slices``), as the hand-derived pass did.
 
 Pinned here: which loops are plain ones, and that the attention kernels keep their pipeline.
 """
@@ -22,17 +22,18 @@ import pytest
 pytest.importorskip("tilelang")
 pytest.importorskip("tvm")
 
-import cleave.schedule.streaming as stream
+import cleave.schedule.repair as stream
 from cleave.core.errors import ScheduleRejected
 from cleave.ir.graph import Iterator
 from cleave.ir.graph_utils import edit_graph, graph_tiers, tmap_by_name
 from cleave.ir.ops import Matmul, Mul, ReduceSum
 from cleave.runtime.compile import build_candidate_code
-from cleave.schedule import apply_tiling, search_tiling
+from cleave.schedule import apply_tiling
+from cleave.schedule.tiling import schedule_kernel
 
 from tests import _explicit_softmax as X
 from tests._lowering import lower_to_cuda
-from tests.graph.apply_tiling.test_streaming import _find, _pick, _unassembled
+from tests.graph.apply_tiling.test_carried_loop import _find, _pick, _proposed, _unassembled
 
 COLUMN = dict(H=4, K=4096, N=256)
 
@@ -43,9 +44,10 @@ def _loop_kinds(code):
 
 
 def _carried(ir, tile, **steps):
-    """``(candidate, loop tier, exp, repaired accumulators)`` of one looped tiling."""
+    """``(candidate, loop tier, exp, repaired accumulators)`` of one looped tiling, its
+    state folded in place (``schedule_kernel``: the accumulators are the reductions)."""
     cand = _pick(ir, tile, **steps)
-    tiled = apply_tiling(cand)
+    tiled = schedule_kernel(cand)
     (site,) = stream.sites(tiled)
     (exp,) = [_find(tiled, e.name)[2] for e in X.exps(ir)]
     loop = _find(tiled, exp.name)[0]
@@ -62,7 +64,7 @@ def _column_steps(ir, step):
 def test_a_slice_multiplied_into_the_softmax_makes_its_loop_a_plain_one():
     """``sum_k(softmax_k(x) * y)``: every iteration loads a slice of ``y`` and multiplies
     it by the exp of the slice of ``x``."""
-    ir = X.streamed_ir(X.column_average, COLUMN)
+    ir = X.repaired_ir(X.column_average, COLUMN)
     cand, loop, exp, accs = _carried(ir, [1, 64], **_column_steps(ir, 32))
     (product,) = [n for n in loop.nodes if type(n) is Mul]
     (y,) = [e.src_node for e in product.inputs if e.src_node is not exp]
@@ -87,7 +89,7 @@ def test_a_slice_multiplied_into_the_softmax_makes_its_loop_a_plain_one():
 def test_attention_keeps_its_pipeline(shapes, tile):
     """The keys reach the accumulators through the exp, and the values are read in place by
     their matmul: nothing is weighted in registers."""
-    ir = X.streamed_ir(X.flash_attention, shapes)
+    ir = X.repaired_ir(X.flash_attention, shapes)
     matmuls = [n for n in ir.nodes if type(n) is Matmul]
     rowsum = next(n for n in ir.nodes if type(n) is ReduceSum)
     (m,) = X.maxes(ir)
@@ -101,7 +103,7 @@ def test_attention_keeps_its_pipeline(shapes, tile):
 def test_logits_that_are_an_input_keep_the_pipeline():
     """``(softmax(x) @ v)``: the loop loads slices of the logits and of the values. The
     logits are consumed by the max and the shift, the values by the matmul."""
-    ir = X.streamed_ir(X.flash_rows, dict(R=256, C=4096, D=64))
+    ir = X.repaired_ir(X.flash_rows, dict(R=256, C=4096, D=64))
     matmul = next(n for n in ir.nodes if type(n) is Matmul)
     rowsum = next(n for n in ir.nodes if type(n) is ReduceSum)
     (m,) = X.maxes(ir)
@@ -114,7 +116,7 @@ def test_logits_that_are_an_input_keep_the_pipeline():
 def test_a_tile_the_loop_does_not_cut_is_not_a_loaded_slice(monkeypatch):
     """What the parent hands down whole is loaded once, in front of the loop: nothing can
     overwrite it. Only a tile the loop cuts per iteration counts."""
-    ir = X.streamed_ir(X.column_average, COLUMN)
+    ir = X.repaired_ir(X.column_average, COLUMN)
     cand = _pick(ir, [1, 64], **_column_steps(ir, 32))
     tiled = _unassembled(cand, monkeypatch)
     loop, _, exp = _find(tiled, X.exps(ir)[0].name)
@@ -132,9 +134,9 @@ def test_a_tile_the_loop_does_not_cut_is_not_a_loaded_slice(monkeypatch):
 def test_only_the_carried_form_changes_the_loop():
     """A max whose row is whole in its tile keeps the loop it sits in as it is: the rule is
     about what a running max and its repair put between a load and its use."""
-    ir = X.streamed_ir(X.column_average_2d, dict(K=4096, N=1024))
+    ir = X.repaired_ir(X.column_average_2d, dict(K=4096, N=1024))
     kinds = {}
-    for cand in search_tiling(ir, topk=1000):
+    for cand in _proposed(ir):
         try:
             tiled = apply_tiling(cand)
         except ScheduleRejected:  # a refused tiling has no kernel

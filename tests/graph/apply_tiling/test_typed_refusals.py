@@ -1,12 +1,14 @@
 """``apply_tiling`` refuses a tiling it cannot build with ``ScheduleRejected`` (CPU).
 
-Four tilings the policy proposes and the tiler used to mishandle or mis-type:
+Four tilings the policy proposed and the tiler used to mishandle or mis-type:
 
 * a value computed inside a loop and also read outside it. The loop's inner placeholders
   then leaked into the main graph and the candidate died with ``KeyError:
   'PlaceHolder_...'`` at the main ``tmap`` fill. It is the traced-order softmax,
   ``exp / sum(exp)`` followed by the value matmul, whenever the row sum is looped: ``exp``
-  goes into the loop with the sum and is still read by the ``div`` outside it.
+  goes into the loop with the sum and is still read by the ``div`` outside it. The policy
+  holds that row sum whole now (the value matmul is computed from it over the same dim),
+  and the refusal is for step maps that come from elsewhere.
 * reductions merged into one loop with different steps. The loop keeps the trip count of
   the reduction that created it while the tiles are cut by the other one, so the kernel was
   *built*, with a loop that ran past the end of its tiles: ``for i0 in T.Pipelined(1024)``
@@ -22,8 +24,8 @@ Four tilings the policy proposes and the tiler used to mishandle or mis-type:
   ``KeyError: 1`` when the matmul was looped and on an assert when it was not.
 
 All four are per-candidate refusals now: callers that drop a candidate on
-``ScheduleRejected`` (the pipeline's schedule stage, the softmax accept filter) can tell
-them from a bug.
+``ScheduleRejected`` (the pipeline's schedule stage, its filter of repaired tilings) can
+tell them from a bug.
 
 One more tiling was *built*, and is refused now:
 
@@ -105,17 +107,23 @@ def _step(cand, node):
     return int(step)
 
 
-def _stepping_half(ir, cand, node):
-    """``cand`` with ``node`` stepping half as far as it does: what the policy proposed
-    for a pair of sibling reductions while it picked each one's first step on its own."""
+def _stepping_at(ir, cand, node, step):
+    """``cand`` with ``node`` stepping ``step``: a step map the policy does not propose,
+    rated by the policy itself."""
     policy = TCPolicy([n for n in ir.nodes if isinstance(n, OutputNode)], get_arch("cuda"),
                       flat_graph=ir)
-    rstep = {n: {k: int(step) // 2 for k, step in v.items()} if n.name == node.name else v
+    rstep = {n: {k: step for k in v} if n.name == node.name else v
              for n, v in cand.rstep_map.items()}
     apart = policy.compute_tile_dict(list(cand.output_tile), rstep)
     assert apart.valid
     apart.n_threads = cand.n_threads
     return apart
+
+
+def _stepping_half(ir, cand, node):
+    """``cand`` with ``node`` stepping half as far as it does: what the policy proposed
+    for a pair of sibling reductions while it picked each one's first step on its own."""
+    return _stepping_at(ir, cand, node, _step(cand, node) // 2)
 
 
 def _outcomes(cands):
@@ -132,21 +140,27 @@ def test_value_read_inside_and_outside_a_loop_is_a_typed_refusal():
     ir = _identity_graph(traced_order_attention, dict(H=32, SQ=64, SKV=256, D=64))
     exp, rowsum = _one(ir, Exp), _one(ir, ReduceSum)
     div = _one(ir, Div, lambda n: n.const is None)
+    value = [n for n in ir.nodes if type(n) is Matmul][-1]
     cands = search_tiling(ir, topk=1000)
+    # The value matmul is computed from the row sum over the keys, so the policy holds the
+    # row sum whole: none of its own tilings loops it.
+    assert cands and {_step(c, rowsum) for c in cands} == {256}
+    # The step maps it used to propose for this graph: the row sum looped on its own, at
+    # every step below the row, in front of the value matmul that reads all of it.
+    looped = [_stepping_at(ir, cand, rowsum, step) for cand in cands for step in (32, 64, 128)]
+    assert all(_step(c, rowsum) < 256 == _step(c, value) and not c.conflicts for c in looped)
 
     # Anything but ScheduleRejected propagates out of here: KeyError was the defect.
-    built, refused = _outcomes(cands)
-
-    looped = [c for c in cands if _step(c, rowsum) < 256]
-    assert looped and len(looped) < len(cands), "the case needs both kinds of tiling"
-    # Exactly the tilings that loop the row sum are refused, and for this reason.
-    assert [c for c, _ in refused] == looped
+    built, refused = _outcomes(looped)
+    # Every tiling that loops the row sum is refused, and for this reason.
+    assert not built and [c for c, _ in refused] == looped
     assert {text for _, text in refused} == {
         f"{exp.name} is computed per iteration of GraphNode_{rowsum.name} but also read "
         f"by {div.name} outside it"
     }
-    # The others hold the whole row in one tile: no loop contains the exp.
-    assert len(built) == len(cands) - len(looped)
+    # The policy's own hold the whole row in one tile: no loop contains the exp.
+    built, refused = _outcomes(cands)
+    assert len(built) == len(cands) and not refused
     for _, tiled in built:
         for tier, owner in graph_tiers(tiled):
             assert owner is None or exp.name not in {n.name for n in tier.nodes}
@@ -807,29 +821,37 @@ def test_group_members_on_different_axes_are_not_started_together():
 
 def normalized_and_plain(x: cl.Tensor["R", "C"], w: cl.Tensor["C", "D"]):
     """(e - mean(e)) @ w + e @ w for e = exp(x): both matmuls contract the columns of e; the
-    first one behind the row sum of the mean that centers them, which no update of the form
-    ``a * F + r`` repairs (it would need the sum of ``w``), so that conflict keeps its pin."""
+    first one behind the row sum of the mean that centers them, which the policy therefore
+    holds at its whole axis. (The second pass finds no update for a loop of that matmul
+    under the sum, so the tilings that step it are rejected.)"""
     e = cl.exp(x)
     return (e - e.mean(-1, keepdim=True)) @ w + e @ w
 
 
 def test_a_sibling_pinned_to_its_whole_axis_is_not_moved_and_moves_nobody():
     """The full-extent exclusion. ``(e - mean(e)) @ w`` contracts the axis its own ancestor,
-    the row sum, reduces, and has no update rule, so the policy pins it to the whole axis
-    (``_full_extent_reduction_axis_ids``). ``exp(x) @ w`` next to it contracts the same
-    axis of the same ``exp``, is in its group, and is not behind the sum. The pinned one
-    stays at its extent; the other is not pulled up to it and keeps its own first step."""
+    the row sum, reduces, so the policy pins that row sum to the whole axis
+    (``_full_extent_reduction_axis_ids``: the reduction another one over its dim is computed
+    from). The two matmuls contract the same axis of the same ``exp`` and are in its group,
+    one behind the sum and one not. The pinned one stays at its extent; the others are not
+    pulled up to it and keep their own first step (what counts for the one under it is the
+    smallest step the row sum would take on its own, which is theirs here)."""
     C = 4096
     ir = _identity_graph(normalized_and_plain, dict(R=64, C=C, D=64))
     policy = _policy_of(ir)
-    matmuls = [n for n in policy.ordered_nodes if isinstance(n, Matmul)]
-    (pinned,) = [n for n in matmuls if 0 in policy._full_extent_reduction_axis_ids.get(n, set())]
-    (plain,) = [n for n in matmuls if n is not pinned]
-    assert any({pinned, plain} <= set(group) for group in policy.compatible_reduction_groups)
+    (pinned,) = [n for n in policy.ordered_nodes
+                 if 0 in policy._full_extent_reduction_axis_ids.get(n, set())]
+    assert isinstance(pinned, ReduceSum)
+    under, plain = [n for n in policy.ordered_nodes if isinstance(n, Matmul)]
+    assert (pinned, under) in policy.reduction_axis_overlap_pairs  # behind the sum
+    assert (pinned, plain) not in policy.reduction_axis_overlap_pairs
+    assert any({pinned, under, plain} <= set(group)
+               for group in policy.compatible_reduction_groups)
     tokens = policy.reduction_axis_provenance
-    assert tokens[pinned][0] & tokens[plain][0]  # one axis of one tensor
+    assert tokens[pinned][0] & tokens[under][0] & tokens[plain][0]  # one axis of one tensor
     alone, starts = _first_steps(policy)
     assert [int(v) for v in alone[pinned].values()] == [C]
+    assert [int(v) for v in alone[under].values()] == [32]
     assert [int(v) for v in alone[plain].values()] == [32]
     assert starts == alone
 

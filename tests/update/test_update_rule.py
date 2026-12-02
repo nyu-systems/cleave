@@ -1,6 +1,6 @@
 """``cleave.ir.update_rule`` and the small pieces the searched path stands on (CPU only):
-expressions, the identity of a loop structure, ``build_expression``, ``values(given=)``,
-``op_index``, the full-extent reducer's two class attributes.
+expressions, the identity of a conflict, ``build_expression``, ``values(given=)``,
+``op_index``, a reduction's two class attributes that say how its buffer is folded.
 """
 
 import pytest
@@ -14,15 +14,16 @@ from cleave.ir.rolling import STAT_DTYPE, build_expression, check_expression
 from cleave.ir.update_rule import (
     EXTENTS,
     SEMANTIC,
-    Obstacle,
-    Streaming,
-    loop_key,
-    repair_of,
+    Conflict,
+    Repair,
+    accumulates,
+    conflict_key,
+    factor_of,
+    rescaled,
     show,
     signature,
     size,
     subterms,
-    update_of,
     uses,
 )
 from cleave.runtime.reference import execute, make_inputs, placeholder_order, values
@@ -31,6 +32,7 @@ from ._attention import FACTOR, flash_by_hand, lowered, node_of
 
 SHAPES = dict(H=4, SQ=8, SKV=32, D=16)
 UPDATE = ("add", "r", ("mul", "a", FACTOR))
+FOLD = ("max", "a", "r")  # what a max's own op does with its old value and its tile
 
 
 # ---------------------------------------------------------------------------- expressions
@@ -40,6 +42,7 @@ def test_show_is_fully_parenthesized():
     assert show(UPDATE) == "(r + (a * exp((m - m'))))"
     assert show("m'") == "m'"
     assert show(("div", ("exp", "m"), ("exp", "m'"))) == "(exp(m) / exp(m'))"
+    assert show(FOLD) == "max(a, r)" and show(("add", "a", "r")) == "(a + r)"
 
 
 def test_size_counts_the_op_nodes_of_the_tree():
@@ -70,9 +73,9 @@ def test_uses():
     ("add", ("mul", "a", FACTOR), "r"),
     ("add", ("mul", FACTOR, "a"), "r"),
 ])
-def test_repair_of_reads_the_factor_whatever_the_operand_order(update):
-    assert repair_of(update) == FACTOR
-    assert repair_of(update_of(repair_of(update))) == FACTOR
+def test_factor_of_reads_the_factor_whatever_the_operand_order(update):
+    assert factor_of(update) == FACTOR
+    assert factor_of(rescaled(factor_of(update))) == FACTOR
 
 
 @pytest.mark.parametrize("update", [
@@ -86,44 +89,63 @@ def test_repair_of_reads_the_factor_whatever_the_operand_order(update):
     ("sub", "r", ("mul", "a", FACTOR)),
     ("add", "a", ("mul", "r", FACTOR)),  # the tile is repaired, not the accumulator
 ])
-def test_repair_of_refuses_what_the_assembly_cannot_emit(update):
-    assert repair_of(update) is None
+def test_factor_of_refuses_what_the_assembly_cannot_emit(update):
+    assert factor_of(update) is None
 
 
-def test_update_of_is_the_canonical_update():
-    assert update_of(FACTOR) == UPDATE
-    assert show(update_of(FACTOR)) == "(r + (a * exp((m - m'))))"
+def test_rescaled_is_the_canonical_update():
+    assert rescaled(FACTOR) == UPDATE
+    assert show(rescaled(FACTOR)) == "(r + (a * exp((m - m'))))"
+
+
+def test_accumulates_is_the_states_own_op_on_its_old_value_and_the_tile():
+    assert accumulates(FOLD, "max") and accumulates(("max", "r", "a"), "max")
+    assert accumulates(("add", "a", "r"), "add") and accumulates(("add", "r", "a"), "add")
+    assert not accumulates(FOLD, "add") and not accumulates(("add", "a", "r"), "max")
+    assert not accumulates(UPDATE, "add")  # rescaled first: it has a factor instead
+    assert factor_of(("add", "a", "r")) is None and factor_of(FOLD) is None
+    assert not accumulates(("max", "a", "m"), "max") and not accumulates("a", "max")
+    assert not accumulates(("sub", "r", "a"), "sub")  # only a commutative op both ways
+    assert accumulates(("sub", "a", "r"), "sub")
 
 
 def test_the_records_are_plain_hashable_data():
-    record = Streaming(("l", "acc"), (("l", FACTOR), ("acc", FACTOR)), "k")
-    assert record == Streaming(("l", "acc"), (("l", FACTOR), ("acc", FACTOR)), "k")
-    assert hash(record) == hash(Streaming(("l", "acc"), (("l", FACTOR), ("acc", FACTOR)), "k"))
-    assert record != Streaming(("l", "acc"), (("l", FACTOR), ("acc", FACTOR)), "other")
+    updates = (("m", FOLD), ("l", UPDATE), ("acc", ("add", "a", "r")))
+    record = Repair("m", ("l", "acc"), updates, "k")
+    assert record == Repair("m", ("l", "acc"), updates, "k")
+    assert hash(record) == hash(Repair("m", ("l", "acc"), updates, "k"))
+    assert record != Repair("m", ("l", "acc"), updates, "other")
     with pytest.raises(AttributeError):
         record.key = "x"
     with pytest.raises(TypeError):
-        Streaming(("l",), (("l", FACTOR),))  # a record always says which graph it is for
-    obstacle = Obstacle("m", ("l", "acc"))
-    assert obstacle == Obstacle("m", ("l", "acc")) and hash(obstacle) == hash(Obstacle("m", ("l", "acc")))
+        Repair("m", ("l",), (("m", FOLD), ("l", UPDATE)))  # it always says which graph it is for
+    # one update per state, the full-extent value's first; a loop's factor is read off its
+    # update (None for one that only folds its tile in)
+    assert record.update("m") == FOLD and record.update("l") == UPDATE
+    assert record.factors() == {"l": FACTOR, "acc": None}
+    conflict = Conflict("m", ("l", "acc"))
+    assert conflict == Conflict("m", ("l", "acc"))
+    assert hash(conflict) == hash(Conflict("m", ("l", "acc")))
 
 
 # ------------------------------------------------------------------ the full-extent reducer
 
 
 def test_every_reducer_says_how_it_is_carried():
-    """How a reduction's value over a prefix and over the next tile combine, and where the
-    carried value starts: a property of the reducer, read by the conflict detection, the
-    references, the ranking and the assembly alike. A contraction declares none (it is
-    never carried, only accumulated under a carried value)."""
+    """What a reduction's macro folds a tile into its buffer by, and where that buffer
+    starts when other updates of the loop read it: a property of the reducer, read by the
+    update search (the op its own hole is offered), the references, the ranking and the
+    repair alike."""
     assert ReduceMax.combine == "max" and ReduceMax.carry_init == NEG_FLT_MAX
     assert ReduceSum.combine == "add" and ReduceSum.carry_init is None  # zero: T.clear
-    assert getattr(Matmul, "combine", None) is None
+    # (every state of a loop is searched, a contraction's too: its macro adds a tile to
+    # its buffer, from zero)
+    assert Matmul.combine == "add" and Matmul.carry_init is None
     # the class default of an accumulated max stays the identity of max
     assert ReduceMax.accum_init == -float("inf")
     node = ReduceMax((4, 8), axis=-1, name="m")
     assert node.accum_init == -float("inf") and type(node).carry_init == NEG_FLT_MAX
-    for cls in (ReduceSum, ReduceMax):
+    for cls in (ReduceSum, ReduceMax, Matmul):
         assert "combine" not in cls._macro_attrs and "carry_init" not in cls._macro_attrs
 
 
@@ -181,38 +203,38 @@ def test_signature_tells_dtypes_apart_only_when_asked():
     assert signature(f16, dtypes=True) != signature(f32, dtypes=True)
 
 
-def test_loop_key_is_equal_across_clone_and_moves_with_the_graph():
+def test_conflict_key_is_equal_across_clone_and_moves_with_the_graph():
     ir = lowered(flash_by_hand, SHAPES)
     full = node_of(ir, ReduceMax).name
     loops = (node_of(ir, Matmul, 1).name, node_of(ir, ReduceSum).name)
-    key = loop_key(ir, full, loops)
-    assert len(key) == 64 and key == loop_key(ir, full, loops)
-    assert loop_key(ir.clone(), full, loops) == key
-    assert loop_key(lowered(flash_by_hand, SHAPES), full, loops) == key  # lowered again
+    key = conflict_key(ir, full, loops)
+    assert len(key) == 64 and key == conflict_key(ir, full, loops)
+    assert conflict_key(ir.clone(), full, loops) == key
+    assert conflict_key(lowered(flash_by_hand, SHAPES), full, loops) == key  # lowered again
     # no extents: the same structure at another shape is the same loop
-    assert loop_key(lowered(flash_by_hand, dict(H=8, SQ=64, SKV=4096, D=16)), full, loops) == key
+    assert conflict_key(lowered(flash_by_hand, dict(H=8, SQ=64, SKV=4096, D=16)), full, loops) == key
     # the loop membership and the full-extent node are part of it
-    assert loop_key(ir, full, loops[::-1]) != key and loop_key(ir, full, loops[:1]) != key
-    assert loop_key(ir, loops[0], loops) != key
+    assert conflict_key(ir, full, loops[::-1]) != key and conflict_key(ir, full, loops[:1]) != key
+    assert conflict_key(ir, loops[0], loops) != key
     # a semantic attribute: the constant of the scaling
     edited = ir.clone()
     node_of(edited, Div).const = 2.0
-    assert loop_key(edited, full, loops) != key
+    assert conflict_key(edited, full, loops) != key
     # ... the start value of an accumulated max
     edited = ir.clone()
     node_of(edited, ReduceMax).accum_init = NEG_FLT_MAX
-    assert loop_key(edited, full, loops) != key
+    assert conflict_key(edited, full, loops) != key
     # ... a name, the wiring (the subtraction reads its operands the other way round)
     edited = ir.clone()
     node_of(edited, Sub).name = "sub_renamed"
-    assert loop_key(edited, full, loops) != key
+    assert conflict_key(edited, full, loops) != key
     edited = ir.clone()
     for edge in node_of(edited, Sub).inputs:
         edge.dst_id = 1 - edge.dst_id
-    assert loop_key(edited, full, loops) != key
+    assert conflict_key(edited, full, loops) != key
     # ... the dtype a value is computed in
-    assert loop_key(lowered(flash_by_hand, SHAPES, cl.f32), full, loops) != key
-    assert loop_key(ir, full, loops) == key  # nothing above touched the graph itself
+    assert conflict_key(lowered(flash_by_hand, SHAPES, cl.f32), full, loops) != key
+    assert conflict_key(ir, full, loops) == key  # nothing above touched the graph itself
 
 
 # ------------------------------------------------------------------------ build_expression

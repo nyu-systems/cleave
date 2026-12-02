@@ -1,8 +1,7 @@
 """What ``cl.softmax`` records, and which exp of a lowered graph is an exact softmax (CPU).
 
 ``cl.softmax`` records the max it is defined with, ``exp(x - max(x)) / sum``: the same
-program as the max written out by hand. Lowering asks the update search for every
-streaming obstacle of the graph, and an exp that reads ``x - max(x)`` is the exp of an
+program as the max written out by hand. An exp that reads ``x - max(x)`` is the exp of an
 exact softmax by structure, whoever wrote it.
 """
 
@@ -67,22 +66,6 @@ def test_the_kernel_key_is_made_of_the_program_and_its_configs():
         "kernel", cache.VALIDATION, program.fingerprint(), names, so.resolve_max_ops(program),
         fields(so, "threads", "cache", "max_ops", "per_output"), fields(sc),
         fields(ev, "max_parallel", "timeout_s"))
-
-
-def test_lowering_asks_for_the_update_rules(monkeypatch):
-    """Every solo graph that is lowered goes through ``_derive_updates``, a softmax of
-    ``cl.softmax`` and one written by hand alike."""
-    from cleave.pipeline import plans
-    from cleave.pipeline.superopt import GraphSet
-
-    def derive(*args, **kwargs):
-        raise AssertionError("update rules were asked for")
-
-    monkeypatch.setattr(plans, "_derive_updates", derive)
-    for fn in (softmax, softmax_by_hand):
-        (graph,) = GraphSet.identity(trace(fn, {"R": 16, "C": 64}, cl.f16))
-        with pytest.raises(AssertionError, match="asked for"):
-            plans.lower(graph)
 
 
 # --------------------------------------------------------- which exp is an exact softmax

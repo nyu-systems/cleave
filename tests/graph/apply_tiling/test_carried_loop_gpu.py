@@ -1,7 +1,8 @@
 """The searched path end to end on a GPU: every family the assembly serves, validated.
 
 ``cl.softmax`` records the explicit max; the flat
-search keeps it, lowering derives the update rule of every streaming obstacle, the tiler
+search keeps it, the schedule stage asks the second pass for the repair of every tiling
+that loops under the max (``schedule.conflicts``, ``plans.repair_of``), the tiler
 carries the max where a loop steps its row, and each kernel is validated against the
 reference of its own flat graph -- which a graph whose exp reads ``x - max(x)`` is, by
 structure, on normal inputs and on every adversarial softmax case its inputs can be shaped
@@ -20,7 +21,7 @@ import cleave.lang as cl
 from cleave import pipeline as P
 from cleave.frontend import trace
 from cleave.runtime.inputs import ADVERSARIAL
-from cleave.schedule.streaming import sites
+from cleave.schedule.repair import sites
 from cleave.schedule.tiling import schedule_kernel
 
 from tests import _explicit_softmax as X
@@ -44,7 +45,11 @@ def _gpu():
 
 
 def _looped(plan) -> bool:
-    return bool(sites(schedule_kernel(plan.tile)))
+    """Whether the kernel of ``plan`` carries a max across a loop: the tiling had a
+    conflict, and its repair made the max state of that loop."""
+    looped = bool(sites(schedule_kernel(plan.tile)))
+    assert looped == bool(plan.tile.conflicts)
+    return looped
 
 
 def _held(report, cases=EVERY_CASE, note=""):
@@ -142,8 +147,8 @@ def test_gpu_a_softmax_over_the_first_axis(cache_root):
     """``sum(softmax(x, 1) * y, 1)`` at 4x4096x64: the softmax runs over the first non-batch
     axis, and every plan of every graph is held to every case. The flash form
     (``sum(e * y) / sum(e)``) loops over K with the max carried; in the forms that divide
-    before the second sum the max keeps its pin, and it may run a loop of its own ahead of
-    what reads it (two passes) -- kernels the hand-derived pass never had."""
+    before the second sum the max is held whole (a loop under it has no repair), and
+    their tilings hold the column in one tile."""
     _gpu()
     tolerance = tolerance_for("softmax_first_axis")
     program = trace(softmax_first_axis, dict(H=4, K=4096, N=64), cl.f16)
@@ -166,8 +171,9 @@ def softmax_mid(x: cl.Tensor["H", "C", "R"]):
 
 
 def test_gpu_a_returned_softmax(cache_root):
-    """Its obstacle is refused (the exp is read next to its finished sum): it keeps its pin
-    and is served while the row fits a block, by the flat graph's own max."""
+    """Every tiling that loops its row is rejected (the exp is read next to its finished
+    sum, outside the sum's loop: tile maps that disagree whatever is carried): it is
+    served while the row fits a block, by the flat graph's own max."""
     _gpu()
     kernel = P.compile(softmax, shapes=dict(R=64, C=1024), dtype=cl.f16, split=False,
                        tolerance=tolerance_for("softmax"), **FAST)

@@ -41,7 +41,6 @@ CASES = {
     "mla_decode_bhsd": (g.mla_decode_bhsd_graph, (1, 128, 4096, 512, 64), {}),
     "mla_prefill_bhsd": (g.mla_prefill_bhsd_graph, (1, 128, 4096, 4096, 192, 128), {}),
     "mqa_bhsd": (g.mqa_bhsd_graph, (1, 32, 1, 4096, 4096, 64), {}),
-    "qknorm": (g.qknorm_graph, (1, 64, 8, 4096, 4096, 128), {"topk": 32, "force_fusion": True}),
 }
 
 

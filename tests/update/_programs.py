@@ -1,4 +1,4 @@
-"""Programs with the max written out, and how the engine tests reach their obstacles.
+"""Programs with the max written out, and how the engine tests reach their conflicts.
 
 Every program here records its own ``exp(x - max(x))`` (``cl.softmax`` records the same);
 the engine is called directly (``engine.run``) or through ``pipeline.plans.lower``.
@@ -15,8 +15,7 @@ from cleave.ir.update_rule import conflict_key
 from cleave.pipeline.superopt import GraphSet
 from cleave.pipeline.update import engine
 from cleave.pipeline.update.instantiate import Recipe
-from cleave.schedule.streaming import obstacles
-from cleave.schedule.tiling import reduction_ancestors, scheduled_reductions
+from cleave.schedule.search import probe_conflicts
 
 EPS = 1e-6
 
@@ -181,31 +180,35 @@ def identity(fn, shapes: dict, dtype=cl.f16):
 
 
 def lowered(graph):
-    """The flat graph of ``graph`` as ``plans.lower`` lowers it, without any derivation."""
+    """The flat graph of ``graph`` as ``plans.lower`` lowers it."""
     from cleave.pipeline.plans import _lower_structure
 
     (ir,) = _lower_structure(graph, graph.structure)
     return ir
 
 
-def the_obstacle(ir, cls=None):
-    """The one conflict of ``ir`` (with ``cls``: the one whose ancestor is of that class; a
-    graph may hold several, such as the max of a softmax and the sums of squares of the RMS
-    norms in front of it, or the max and the row sum of the traced order)."""
-    nodes, red = scheduled_reductions(ir)
+def conflicts(ir) -> list:
+    """The conflicts of ``ir`` (``ir.update_rule.Conflict``, graph order) as the tile maps
+    of the tiling its search starts from show them (``schedule.search.probe_conflicts``)."""
+    from cleave.ir.update_rule import Conflict
+
+    return [Conflict(c.full, tuple(c.loops)) for c in probe_conflicts(ir)]
+
+
+def the_conflict(ir, cls=None):
+    """The one conflict of ``ir`` (with ``cls``: the one whose full-extent node is of that
+    class; a graph may hold several, such as the max and the row sum of the traced order)."""
     by_name = {n.name: n for n in ir.nodes}
-    found = [ob for ob in obstacles(nodes, red, reduction_ancestors(nodes))
-             if cls is None or type(by_name[ob.full]) is cls]
-    (ob,) = found
-    return ob
+    (found,) = [c for c in conflicts(ir) if cls is None or type(by_name[c.full]) is cls]
+    return found
 
 
 def derivation(graph, ir=None, cls=None, **kw):
-    """``engine.run`` for the one obstacle of ``graph``'s flat graph (``the_obstacle``; no
+    """``engine.run`` for the one conflict of ``graph``'s flat graph (``the_conflict``; no
     memo, no store)."""
     ir = lowered(graph) if ir is None else ir
-    ob = the_obstacle(ir, cls)
-    return engine.run(ir, ob, Recipe.of(graph), key=conflict_key(ir, ob.full, ob.loops), **kw)
+    c = the_conflict(ir, cls)
+    return engine.run(ir, c, Recipe.of(graph), key=conflict_key(ir, c.full, c.loops), **kw)
 
 
 MHA = tuple(dict(H=32, SQ=4096, SKV=4096, D=64).items())  # demo/mha_prefill.py

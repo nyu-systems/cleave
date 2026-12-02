@@ -1,10 +1,11 @@
-"""Ranking of the rules that reproduce the flat graph, and the no-float64 guards.
+"""Ranking of the updates that reproduce the flat graph, and the no-float64 guards.
 
 The test is exact in a finite field, where ``exp(m - m')`` and ``exp(m) / exp(m')`` are the
 same element; the float replay tells them apart. The grade is accuracy at the resolution of
-the output, then the op count decides; only rules the assembly can emit are ranked; a value
-that is not finite at ANY iteration rejects a combination, and so does a carried value that
-is not the flat graph's within float32 rounding. CPU only (the MHA flash form is searched
+the output, then the op count decides; only updates a loop can emit in place are ranked; a
+value that is not finite at ANY iteration rejects a combination, and so does a carried value
+that is not the flat graph's within float32 rounding. A combination is one update per state
+of the loop, the full-extent value's own included. CPU only (the MHA flash form is searched
 first).
 """
 
@@ -16,17 +17,35 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from cleave.ir.update_rule import show, update_of
-from cleave.pipeline.update import rank, store, texts
+from cleave.ir.update_rule import rescaled, show
+from cleave.pipeline.update import engine, rank, search, store, texts
 from cleave.pipeline.update.rank import Ranked, Replay, order, replay
 
 from ._attention import FACTOR
 from ._programs import MHA, attention, derivation, flash, mha_derivation, searched
 
 E = ("exp", ("sub", "m", "m'"))
-CANONICAL = update_of(FACTOR)
-QUOTIENT = update_of(("div", ("exp", "m"), ("exp", "m'")))  # the same field element
+CANONICAL = rescaled(FACTOR)
+QUOTIENT = rescaled(("div", ("exp", "m"), ("exp", "m'")))  # the same field element
 FP16_RHO = 2.0 ** -10 + 8 * 2.0 ** -23
+
+
+def states(d) -> tuple:
+    """The states of a derivation's loop: the full-extent value, then the ones under it."""
+    return (d.full, *d.loops)
+
+
+def updates(d, under, own=None) -> dict:
+    """One update per state: the full-extent value by ``own`` (its own op on its old value
+    and the tile, as the engine chose it, by default), every state under it by ``under``."""
+    return {d.full: d.chosen[d.full] if own is None else own, **{a: under for a in d.loops}}
+
+
+def choices(d, under, own=None) -> dict:
+    """``rank.rank``'s choices: the updates ``under`` for every state under the full-extent
+    value, and ``own`` (default: the engine's) for that value itself."""
+    return {d.full: [d.chosen[d.full]] if own is None else list(own),
+            **{a: list(under) for a in d.loops}}
 
 
 def row(rules, errors, cost):
@@ -53,13 +72,23 @@ def test_a_grade_counts_quarter_decades_above_the_resolution():
     assert rank.grade(1e-2, 1e-2, FP16_RHO) == 0  # the best on its case
 
 
-def test_search_only_rules_the_assembly_can_emit_are_ranked():
+def test_search_only_updates_a_loop_can_emit_are_ranked():
+    """The engine hands the ranking what a loop can emit in place (``engine.emits``): an
+    update that reproduces the flat graph in another form is a match of the search and no
+    choice of the ranking."""
     d = mha_derivation()
+    assert d.chosen[d.full] == ("max", "a", "r") and engine.emits(d.chosen[d.full], "max")
     ratio = ("add", "r", ("div", ("mul", "a", ("exp", "m")), ("exp", "m'")))  # no factor
-    ranked, rejected = rank.rank(d.kernel, d.loops, {a: [ratio, CANONICAL] for a in d.loops},
-                                 [(4, "normal")])
-    assert [r.rules for r in ranked + rejected] == [{a: CANONICAL for a in d.loops}]
-    assert rank.rank(d.kernel, d.loops, {a: [ratio] for a in d.loops}, [(4, "normal")]) == ([], [])
+    cases, _ = engine.reference_data(d.flat)
+    for hole in d.holes[1:]:
+        leaves, target, _, excluded = engine.hole_blocks(cases, d.full, hole.state)
+        assert search.agrees(ratio, leaves, target, excluded)  # the same field element
+        assert not engine.emits(ratio, hole.own, d.full)
+        assert engine.emits(CANONICAL, hole.own, d.full)
+        assert not engine.emits(CANONICAL, "max", d.full)  # a max is not rescaled
+        assert hole.emittable == [CANONICAL] and len(hole.matches) > 1
+        assert [u for u in hole.matches if engine.emits(u, hole.own, d.full)] == [CANONICAL]
+    assert [r.rules for r in d.ranked] == [updates(d, CANONICAL)] and not d.rejected
 
 
 def test_search_the_replay_puts_the_stable_form_first():
@@ -67,9 +96,9 @@ def test_search_the_replay_puts_the_stable_form_first():
     ``exp(m - m')`` does; in floating point its exp overflows on large logits, so the replay
     rejects it, and on the normal cases it costs one op more."""
     d = mha_derivation()
-    ranked, rejected = rank.rank(d.kernel, d.loops, {a: [QUOTIENT, CANONICAL] for a in d.loops},
+    ranked, rejected = rank.rank(d.kernel, states(d), choices(d, [QUOTIENT, CANONICAL]),
                                  [(32, "normal"), (32, "large_logits")])
-    assert ranked[0].rules == {a: CANONICAL for a in d.loops}
+    assert ranked[0].rules == updates(d, CANONICAL)
     assert any("non-finite" in r.rejected for r in rejected)
 
 
@@ -84,28 +113,31 @@ OVERFLOWING = ("add", E, ("sub", ONE_OVER, ONE_OVER))
 
 def test_search_a_value_that_is_not_finite_at_an_inner_iteration_only_rejects():
     d = mha_derivation()
-    update = update_of(OVERFLOWING)
-    factors = {a: OVERFLOWING for a in d.loops}
-    seen = replay(d.kernel, factors, 32, "increasing")
+    update = rescaled(OVERFLOWING)
+    seen = replay(d.kernel, updates(d, update), 32, "increasing")
     tile = int(re.fullmatch(rf"non-finite {re.escape(show(GROWING))} at tile (\d+)",
                             seen.why).group(1))
     assert tile > 0  # finite at the first iteration ...
     assert not seen.finite and seen.same_value and np.isfinite(seen.error)  # ... and at the end
-    canonical = replay(d.kernel, {a: FACTOR for a in d.loops}, 32, "increasing")
+    canonical = replay(d.kernel, updates(d, CANONICAL), 32, "increasing")
     assert canonical.why == "" and seen.error == canonical.error  # the same outputs
-    ranked, rejected = rank.rank(d.kernel, d.loops, {a: [update] for a in d.loops},
+    ranked, rejected = rank.rank(d.kernel, states(d), choices(d, [update]),
                                  [(32, "normal"), (32, "increasing")])
     assert not ranked and [r.case for r in rejected] == ["increasing@32"]
     assert rejected[0].rejected == f"{seen.why} on increasing@32"
 
 
-def _off(fold, by):
-    def combine(a, b):
-        return fold(a, b) * (1.0 + by) + by
-    return combine
+def _replay_ops(monkeypatch):
+    """Two unary ops for the float replay alone (the search forms neither): ``ulp(x)``, the
+    next float32 above ``x``, and ``off(x)``, ``x`` a percent and a hundredth off. Around
+    the full-extent value's own update they are a fold that rounds another way, and one
+    that is another value."""
+    monkeypatch.setitem(rank.UNARY, "ulp",
+                        lambda v: torch.nextafter(v, torch.full_like(v, float("inf"))))
+    monkeypatch.setitem(rank.UNARY, "off", lambda v: v * (1.0 + 1e-2) + 1e-2)
 
 
-def test_search_a_carried_value_is_held_to_float32_rounding():
+def test_search_a_carried_value_is_held_to_float32_rounding(monkeypatch):
     """The carried value at the end is the flat graph's within the rounding of float32 in
     another order and another tiling (``reference.folds_to``): one ulp per tile is within
     it, for a max as for a sum; a fold off by more is rejected."""
@@ -113,36 +145,43 @@ def test_search_a_carried_value_is_held_to_float32_rounding():
 
     from ._programs import identity, sum_shifted
 
+    _replay_ops(monkeypatch)
     s = derivation(identity(sum_shifted, dict(R=16, C=64, D=8)))
     assert not s.refused and type(s.kernel.node(s.kernel.tile, s.full)) is ReduceSum
     m = mha_derivation()
 
-    def ulp(fold):
-        def combine(a, b):
-            v = fold(a, b)
-            return torch.nextafter(v, torch.full_like(v, float("inf")))
-        return combine
-
-    for d, fold in ((s, torch.add), (m, torch.maximum)):
-        choices = {a: [CANONICAL] for a in d.loops}
-        for combine in (None, ulp(fold)):
-            ranked, rejected = rank.rank(d.kernel, d.loops, choices, [(32, "normal")],
-                                         combine=combine)
+    for d, op in ((s, "add"), (m, "max")):
+        own = (op, "a", "r")
+        assert d.chosen[d.full] == own
+        for fold in (own, ("ulp", own)):
+            ranked, rejected = rank.rank(d.kernel, states(d), choices(d, [CANONICAL], [fold]),
+                                         [(32, "normal")])
             assert len(ranked) == 1 and not rejected
-        ranked, rejected = rank.rank(d.kernel, d.loops, choices, [(32, "normal")],
-                                     combine=_off(fold, 1e-2))
+        ranked, rejected = rank.rank(d.kernel, states(d),
+                                     choices(d, [CANONICAL], [("off", own)]), [(32, "normal")])
         assert not ranked
         assert rejected[0].rejected == f"the carried {d.full} is not the flat graph's on normal@32"
         assert rejected[0].replays["normal@32"].finite
 
 
-def test_search_no_rule_survives_a_wrong_carry():
+def test_search_no_rule_survives_a_wrong_carry(monkeypatch):
+    """A full-extent value whose every update carries another value than the flat graph's:
+    the engine has no repair, and says which check of the replay failed."""
     _, graphs = searched(attention, MHA, 11)
     d = mha_derivation()
-    refused = derivation(flash(graphs), combine=_off(torch.maximum, 1e-2))
+    _replay_ops(monkeypatch)
+    real = engine.emittable_updates
+
+    def wrong_carry(hole, *args, **kwargs):
+        found = real(hole, *args, **kwargs)
+        return [("off", u) for u in found] if hole.state == d.full else found
+
+    monkeypatch.setattr(engine, "emittable_updates", wrong_carry)
+    refused = derivation(flash(graphs))
     assert refused.refused == texts.NO_REPLAY.format(
-        loops=", ".join(d.loops),
+        loops=", ".join(states(d)),
         case=f"the carried {d.full} is not the flat graph's on normal@32")
+    assert not refused.bug and not refused.updates
 
 
 # ----------------------------------------------------------------------------- no float64

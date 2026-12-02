@@ -31,7 +31,7 @@ def test_qknorm_transposed_normalized_key_is_not_charged_a_second_staging_buffer
     ``t_k_norm_cast``), whose bytes the gemm's own footprint already charges. The policy's
     mirror of the transposed-operand staging used to charge ``k_n`` once more (32768 bytes
     at 128 keys of D=128 in fp16), which put every 64-query-row tiling at 128 keys and 128
-    threads over the shared-memory cap: 27 tilings, 18 of which validated, were lost."""
+    threads over the shared-memory cap, and those tilings were lost."""
     graph = qknorm_graph(1, 64, 8, 4096, 4096, 128)
     outputs = [n for n in graph.nodes if isinstance(n, OutputNode)]
     arch = current_target().arch
@@ -46,7 +46,11 @@ def test_qknorm_transposed_normalized_key_is_not_charged_a_second_staging_buffer
 
     candidates = search_tiling(graph, topk=100000, force_fusion=True)
     by_tile = Counter((tuple(c.output_tile), c.n_threads) for c in candidates)
-    assert len(candidates) == 189
+    # One candidate a kernel: 21, 3 a tile at 128 threads. The sums of squares of the two
+    # RMS norms are held whole (QK^T contracts the normed dim), and QK^T under them is
+    # absorbed into the loop over the keys whatever its step, so its steps are one kernel
+    # and one candidate.
+    assert len(candidates) == 21
     assert {t: by_tile[(t, 128)] for t in ((1, 64, 32), (1, 64, 64), (1, 64, 128))} == {
-        (1, 64, 32): 27, (1, 64, 64): 27, (1, 64, 128): 27,
+        (1, 64, 32): 3, (1, 64, 64): 3, (1, 64, 128): 3,
     }

@@ -2,16 +2,19 @@
 
 ``cl.softmax`` records ``exp(x - max(x)) / sum``, and the flat graph keeps it as written: a
 ``ReduceMax`` and the subtraction ahead of the exp, which ``runtime.inputs.softmax_axis``
-recognizes as the exp of an exact softmax. Where a reduction wants to loop under the max (a
-streaming obstacle), lowering writes the found update rule on the max (a ``Streaming``
-record) or the reason it has none (``ir.streaming_refusals``); a graph that has no tiling
-says that reason in the plan summary. At a split factor, a solo graph of a program split
-over its softmax dim lowers to a partial and a combine built from its loop state, each a
-flat graph with its own max and rule (the pair, its refusals and its plans:
+recognizes as the exp of an exact softmax. Lowering looks for nothing else. A tiling that
+steps a reduction under the max has tile maps that conflict (``schedule.conflicts``), and
+``schedule`` asks the second pass for the repair of each conflict (``plans.repair_of``): a
+tiling that has one carries it (``TileDict.repairs``), one that has none is rejected with
+the reason (``PlanSet.rejected``), and a graph that has no tiling says the reasons in the
+plan summary. At a split factor, a solo graph of a program split over its softmax dim
+lowers to a partial and a combine built from its loop state, each a flat graph with its
+own max and its own repair (the pair, its refusals and its plans:
 ``tests/pipeline_api/test_softmax_split.py``).
 """
 
 import re
+from collections import Counter
 
 import pytest
 
@@ -22,11 +25,12 @@ import cleave.lang as cl
 from cleave import pipeline as P
 from cleave.frontend import trace
 from cleave.ir.ops import Exp, ReduceMax, Sub
-from cleave.ir.update_rule import loop_key
-from cleave.pipeline.plans import ROW_LIMIT, _lower_structure, describe_tile, lower
+from cleave.ir.update_rule import Repair, conflict_key
+from cleave.pipeline.plans import NO_TILING, _search, describe_tile, lower, repair_of
 from cleave.pipeline.superopt import GraphSet
 from cleave.runtime.inputs import softmax_axis
 from cleave.runtime.reference import fingerprint_seed
+from cleave.schedule.search import probe_conflicts
 from tests._explicit_softmax import stable_exp
 
 FACTOR = ("exp", ("sub", "m", "m'"))
@@ -77,21 +81,36 @@ def _lowered(fn, sizes, dtype=cl.f16):
     return prog, ir
 
 
-def _without_derivation(fn, sizes, dtype=cl.f16):
-    (graph,) = GraphSet.identity(trace(fn, sizes, dtype))
-    (ir,) = _lower_structure(graph, graph.structure)
-    return ir
+def _kind(ir, name) -> str:
+    return type(next(n for n in ir.nodes if n.name == name)).__name__
 
 
-def test_identity_graph_carries_the_found_rule_on_its_max():
+def _held_to(repair, ir, full) -> None:
+    """``repair`` is the one the second pass finds for a softmax's max on ``ir``: the max
+    folds its tile in by its own op, every loop under it is rescaled by ``exp(m - m')``
+    and then adds its tile, and the key is this graph's."""
+    assert isinstance(repair, Repair) and repair.full == full.name
+    assert repair.update(full.name) == ("max", "a", "r")
+    assert tuple(repair.factors().items()) == tuple((acc, FACTOR) for acc in repair.loops)
+    assert repair.key == conflict_key(ir, full.name, repair.loops)
+
+
+def test_a_looped_tiling_of_the_identity_graph_carries_the_found_repair():
+    """The tilings of the flash form at S_KV = 4096 loop under the max: each carries the
+    repair of that conflict, found once for the graph whatever the tiling."""
     _, ir = _lowered(flash, SHAPES)
     (full,) = [n for n in ir.nodes if type(n) is ReduceMax]
-    record = full.streaming
-    assert [type(next(n for n in ir.nodes if n.name == name)).__name__
-            for name in record.loops] == ["Matmul", "ReduceSum"]
-    assert record.rules == tuple((acc, FACTOR) for acc in record.loops)
-    assert record.key == loop_key(ir, full.name, record.loops)
-    assert ir.streaming_refusals == [] and len(ir.derivations) == 1
+    rejected = Counter()
+    cands = _search(ir, 4, False, None, rejected)
+    assert len(cands) == 4 and not rejected
+    for cand in cands:
+        (conflict,) = cand.conflicts
+        assert conflict.full == full.name and set(cand.repairs) == {full.name}
+        repair = cand.repairs[full.name]
+        assert [_kind(ir, name) for name in repair.loops] == ["Matmul", "ReduceSum"]
+        assert tuple(conflict.loops) == tuple(repair.loops)
+        _held_to(repair, ir, full)
+    assert len(ir.derivations) == 1 and not ir.derivations[0].refused
 
 
 def test_flat_graph_has_the_max_ahead_of_the_exp():
@@ -113,84 +132,95 @@ def test_flat_graph_has_the_max_ahead_of_the_exp():
 
 
 @pytest.mark.parametrize("fn, sizes, why", [
-    # the max, then the row sum under it: no update of the value matmul under either
+    # the max, then the row sum under it: no update of the value matmul under the max, and
+    # none of the row sum itself once it loops under that max
     (traced, SHORT, ("reduce_max_2_5: no update of ", "reduction_2_8: no update of ")),
     (mean_shift, dict(R=64, C=256), ("reduction_1_1: no update of ",)),
 ], ids=["traced_256", "mean_shift_256"])
-def test_a_refused_obstacle_leaves_the_tiling_candidates_as_they_are(fn, sizes, why):
-    """A graph whose obstacles are not served gets their reasons, and ``search_tiling``
-    lists the candidates of the same graph lowered without any derivation, in the same
-    order."""
+def test_a_conflict_without_a_repair_leaves_the_other_tilings_as_they_are(fn, sizes, why):
+    """A graph whose conflicts have no repair: the second pass says why of each, and the
+    plans are the tilings without a conflict that the build schedules, as ``search_tiling``
+    lists them for the same graph when nothing repairs anything, in the same order."""
+    from cleave.core.errors import ScheduleRejected
     from cleave.schedule import search_tiling
+    from cleave.schedule.tiling import schedule_kernel
 
-    _, ir = _lowered(fn, sizes)
-    reasons = ir.streaming_refusals
+    def builds(cand) -> bool:
+        if cand.conflicts:  # nothing repairs it here: it has no kernel to build
+            return False
+        try:
+            schedule_kernel(cand)
+        except ScheduleRejected:
+            return False
+        return True
+
+    prog, ir = _lowered(fn, sizes)
+    conflicts = probe_conflicts(ir)
+    reasons = [f"{c.full}: {repair_of(ir, c)}" for c in conflicts]
     assert len(reasons) == len(why) and all(w in r for w, r in zip(why, reasons))
-    assert not [n for n in ir.nodes if getattr(n, "streaming", None)]
-    plain = _without_derivation(fn, sizes)
-    with_reason = [describe_tile(t) for t in search_tiling(ir, topk=16)]
-    assert with_reason
-    assert with_reason == [describe_tile(t) for t in search_tiling(plain, topk=16)]
+    plans = P.schedule(GraphSet.identity(prog), P.ScheduleConfig(topk=16))
+    assert not plans.refused
+    with_reason = [describe_tile(p.tile) for p in plans]
+    assert with_reason and not any(p.tile.conflicts or p.tile.repairs for p in plans)
+    assert with_reason == [describe_tile(t) for t in search_tiling(ir, topk=16, accept=builds)]
+    # a tiling the pipeline rejected for a conflict says that conflict's reason
+    for told in plans.rejected:
+        reason = told.removeprefix("g0 solo main: ")
+        if reason.split(": ")[0] in [c.full for c in conflicts]:
+            assert reason in reasons, told
 
 
 def test_schedule_keeps_looped_plans_and_reports_no_refusal():
     """The flash form at S_KV = 4096: every plan loops over the keys with the max carried;
     the plain twin, without a max, has the same number of tilings."""
     from cleave.schedule import apply_tiling
-    from cleave.schedule.streaming import sites
+    from cleave.schedule.repair import sites
 
     prog = trace(flash, SHAPES, cl.f16)
     plans = P.schedule(GraphSet.identity(prog), P.ScheduleConfig(topk=4))
     twin = P.schedule(GraphSet.identity(trace(flash_twin, SHAPES, cl.f16)), P.ScheduleConfig(topk=4))
-    assert len(plans) == len(twin) == 4 and not plans.refused
+    assert len(plans) == len(twin) == 4 and not plans.refused and not plans.rejected
     for plan in plans:
         (site,) = sites(apply_tiling(plan.tile))
         assert site.extent == site.block == 4096 and 1 < site.step < 4096
         (full,) = [n for n in plan.tile.flat_graph.nodes if type(n) is ReduceMax]
-        assert full.streaming is not None  # the candidate carries the recorded flat graph
+        # the candidate carries the repair of its conflict, found for its flat graph
+        assert site.full == full.name and set(plan.tile.repairs) == {full.name}
+        _held_to(plan.tile.repairs[full.name], plan.tile.flat_graph, full)
 
 
 def test_refusal_reason_reaches_the_plan_summary():
     """A row longer than a block whose exp is also read where it is not summed (the square
-    of the softmax's numerator): the max has its rule, but every loop over the row would
-    hand the exp, computed per iteration, to the product outside it. No tiling, and the
-    summary says why."""
+    of the softmax's numerator): the max has its repair, but every loop over the row would
+    hand the exp, computed per iteration, to the product outside it, which needs it whole.
+    No tiling, and the summary says why."""
     prog = trace(cube, dict(R=64, C=16384), cl.f16)
     plans = P.schedule(GraphSet.identity(prog), P.ScheduleConfig(topk=4))
     assert not plans and plans.refused  # (fusion="auto": once unforced, once forced)
     for refusal in plans.refused:
         text = str(refusal.error)
-        assert text.startswith("no tiling candidates (") and ROW_LIMIT not in text
-        assert re.search(r"exp_\d+ is computed per iteration of GraphNode_\w+ but also read by "
-                         r"mul_\d+ outside it", text), text
+        assert text.startswith("no tiling candidates ("), text
+        # The tile maps say it, before anything is built: the product asks for the exp of
+        # the whole row, the row sum for a slice of it. (It was ``apply_tiling``'s "exp_N
+        # is computed per iteration of GraphNode_... but also read by mul_N outside it".)
+        assert re.search(r"exp_\d+ is needed whole \(N along its dim N\) and N per iteration "
+                         r"by reduction_\w+", text), text
         assert refusal.reason in plans.summary()
 
 
 def test_a_carried_max_is_not_blamed_when_the_policy_makes_no_tiling():
-    """MHA at D = 2048 over 4096 keys: the flash form's max has its record and nothing is
-    pinned, yet no tiling fits (the 2048-wide head dim under a key loop). That is
-    NO_TILING, not the row limit; the traced form, whose max is held whole, keeps the row
-    limit with its reason."""
-    from cleave.pipeline.plans import EVERY_CONFLICT_CARRIED, NO_TILING
-    from cleave.schedule.tiling import carried_reductions
-
+    """MHA at D = 2048 over 4096 keys: the conflict of the flash form's max has its repair,
+    yet no tiling fits (the 2048-wide head dim under a key loop). The refusal is NO_TILING
+    and names no conflict."""
     wide = dict(H=1, SQ=64, SKV=4096, D=2048)
-    (graph,) = list(GraphSet.identity(trace(flash, wide, cl.f16)))
-    (ir,) = lower(graph)
-    assert ir.streaming_refusals == []
-    assert [n.name for n in carried_reductions(ir)] == [
-        n.name for n in ir.nodes if getattr(n, "streaming", None) is not None]
-    plans = P.schedule(GraphSet.identity(trace(flash, wide, cl.f16)), P.ScheduleConfig(topk=1000))
+    prog, ir = _lowered(flash, wide)
+    (full,) = [n for n in ir.nodes if type(n) is ReduceMax]
+    (conflict,) = probe_conflicts(ir)
+    _held_to(repair_of(ir, conflict), ir, full)
+    plans = P.schedule(GraphSet.identity(prog), P.ScheduleConfig(topk=1000))
     assert not plans and plans.refused
     for refusal in plans.refused:
-        text = str(refusal.error)
-        assert ROW_LIMIT not in text
-        assert text == f"{NO_TILING}; {EVERY_CONFLICT_CARRIED}", text
-
-    plans = P.schedule(GraphSet.identity(trace(traced, wide, cl.f16)), P.ScheduleConfig(topk=1000))
-    assert not plans and plans.refused
-    for refusal in plans.refused:
-        assert str(refusal.error).startswith(f"{ROW_LIMIT}; it is not carried across a loop: ")
+        assert str(refusal.error) == NO_TILING, str(refusal.error)
 
 
 def test_search_graphs_keep_the_max():
@@ -203,15 +233,17 @@ def test_search_graphs_keep_the_max():
         (ir,) = lower(graph)
         (exp,) = _exps(ir)
         assert softmax_axis(exp) == -1
-        # a returned softmax has its rule (its looped tilings are refused, not the record)
-        assert ir.streaming_refusals == []
-        (full,) = [n for n in ir.nodes if getattr(n, "streaming", None) is not None]
-        assert type(full) is ReduceMax
+        # the conflict of a returned softmax has its repair (it is the looped tilings that
+        # have no kernel, not the max that has no update)
+        (full,) = [n for n in ir.nodes if type(n) is ReduceMax]
+        (conflict,) = probe_conflicts(ir)
+        _held_to(repair_of(ir, conflict), ir, full)
 
 
-def test_search_of_attention_records_the_flash_form_only():
-    """The flash form (row sum and value matmul siblings) gets the found rule; the traced
-    order, whose value matmul reads the finished row sum, keeps its pin with the reason."""
+def test_search_of_attention_repairs_the_flash_form_only():
+    """The flash form (row sum and value matmul siblings) gets the found repair, and its
+    plans loop under the max; the traced order, whose value matmul reads the finished row
+    sum, has none, and its looped tilings are rejected with the reason."""
     prog = trace(traced, dict(H=4, SQ=64, SKV=1024, D=64), cl.f16)
     graphs = P.superoptimize(prog, P.SuperoptConfig(max_ops=13, cache=False))
     found = {}
@@ -220,20 +252,32 @@ def test_search_of_attention_records_the_flash_form_only():
         (ir,) = lower(graph)
         (full,) = [n for n in ir.nodes if type(n) is ReduceMax]
         assert softmax_axis(_exps(ir)[0]) == -1
-        found[graph.summary()] = (getattr(full, "streaming", None) is not None,
-                                  ir.streaming_refusals)
+        conflicts = probe_conflicts(ir)
+        assert conflicts[0].full == full.name
+        found[graph.summary()] = (graph, ir, [(c.full, repair_of(ir, c)) for c in conflicts])
     assert sorted(found) == ["solo matmul>div>max>sub>exp>sum>div>matmul",
                              "solo matmul>div>max>sub>exp>sum>matmul>div"]
-    assert found["solo matmul>div>max>sub>exp>sum>matmul>div"] == (True, [])
-    recorded, (why, why_sum) = found["solo matmul>div>max>sub>exp>sum>div>matmul"]
-    assert not recorded and why.startswith("reduce_max_") and "no update of " in why
-    assert why_sum.startswith("reduction_") and "no update of " in why_sum  # the row sum
+    flash_graph, ir, ((name, repair),) = found["solo matmul>div>max>sub>exp>sum>matmul>div"]
+    _held_to(repair, ir, next(n for n in ir.nodes if n.name == name))
+    traced_graph, _, ((name, why), (name_sum, why_sum)) = found[
+        "solo matmul>div>max>sub>exp>sum>div>matmul"]
+    assert name.startswith("reduce_max_") and isinstance(why, str) and "no update of " in why
+    assert name_sum.startswith("reduction_") and "no update of " in why_sum  # the row sum
+
+    # ... and that is what ``schedule`` makes of them. At 1024 keys every tiling loops: the
+    # flash form's carry the repair, the traced order's are all rejected with the reason.
+    plans = P.schedule(graphs, P.ScheduleConfig(topk=4))
+    assert len(plans) == 4 and all(p.graph is flash_graph and p.tile.conflicts for p in plans)
+    (refusal,) = plans.refused
+    assert refusal.graph_index == traced_graph.index
+    text = str(refusal.error)
+    assert text.startswith(f"{NO_TILING} (") and text.endswith(f"x {name}: {why})"), text
 
 
-def test_search_the_flash_form_split_lowers_to_two_flat_graphs_with_their_own_rules():
+def test_search_the_flash_form_split_lowers_to_two_flat_graphs_with_their_own_repairs():
     """``lower(solo graph, f)`` of a program split over its softmax dim: the partial and the
     combine built from the flash form's loop state are each a flat graph with the max ahead
-    of its exp, and each carries the rule derived for that graph (keyed by it, not by the
+    of its exp, and each gets the repair found for that graph (keyed by it, not by the
     solo graph). The keys have no extents, so every split factor shares one derivation per
     stage. Without a factor the flash form lowers alone, as for an unsplit program."""
     prog = trace(traced, dict(H=4, SQ=64, SKV=1024, D=64), cl.f16)
@@ -242,17 +286,18 @@ def test_search_the_flash_form_split_lowers_to_two_flat_graphs_with_their_own_ru
     (graph,) = [g for g in graphs if g.summary().endswith("sum>matmul>div")]
     (solo,) = lower(graph)
     (full,) = [n for n in solo.nodes if type(n) is ReduceMax]
-    keys = {"solo": {full.streaming.key}}
+    (conflict,) = probe_conflicts(solo)
+    keys = {"solo": {repair_of(solo, conflict).key}}
     for factor in (4, 8):
         for role, stage in zip(("partial", "combine"), lower(graph, factor)):
             (full,) = [n for n in stage.nodes if type(n) is ReduceMax]
-            record = full.streaming
-            assert record.key == loop_key(stage, full.name, record.loops)
-            assert record.rules == tuple((acc, FACTOR) for acc in record.loops)
-            assert stage.streaming_refusals == [] and len(stage.derivations) == 1
+            (conflict,) = probe_conflicts(stage)
+            repair = repair_of(stage, conflict)
+            _held_to(repair, stage, full)
+            assert len(stage.derivations) == 1 and not stage.derivations[0].refused
             (exp,) = _exps(stage)
             sub = exp.inputs[0].src_node
             assert type(sub) is Sub and full in [e.src_node for e in sub.inputs]
-            keys.setdefault(role, set()).add(record.key)
+            keys.setdefault(role, set()).add(repair.key)
     assert {role: len(k) for role, k in keys.items()} == {"solo": 1, "partial": 1, "combine": 1}
     assert len(set.union(*keys.values())) == 3

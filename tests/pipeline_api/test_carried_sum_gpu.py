@@ -22,7 +22,7 @@ from cleave.frontend import trace
 from cleave.ir.ops import ReduceSum
 from cleave.pipeline.report import validation_kind
 from cleave.schedule import apply_tiling
-from cleave.schedule.streaming import sites
+from cleave.schedule.repair import sites
 
 from tests._tolerances import tolerance_for
 

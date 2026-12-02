@@ -364,26 +364,58 @@ OUTCOMES = {
 }
 
 
-def test_the_softmax_accept_filter_schedules_as_the_build_does(monkeypatch):
-    """The softmax filter keeps a candidate iff the default build schedules it: both go
-    through ``schedule_kernel``. The refusals above are the build's, not ``apply_tiling``'s,
-    so a filter that asked ``apply_tiling`` alone agreed with the build only as long as
-    the assembly happened to refuse the same tilings first."""
+@pytest.mark.parametrize("program, shapes, repaired", [
+    # exp(x - max(x)) / sum: its divide reads the exp next to the sum, outside the sum's
+    # loop: every tiling that loops the row is rejected, every one that is kept holds it whole
+    ("softmax_rows", dict(R=64, C=1024), False),
+    # sum_k(softmax_k(x) * y): the tilings that loop under the max are repaired, and the
+    # assembly refuses some of them (a single row, one element of the dim per iteration)
+    ("column_average", dict(H=4, K=256, N=64), True),
+], ids=["whole_rows", "repaired_loops"])
+def test_the_filter_of_repaired_tilings_schedules_as_the_build_does(
+        program, shapes, repaired, monkeypatch, tmp_path):
+    """The pipeline's search of a graph that holds a reduction whole (``plans._search``)
+    keeps a candidate iff the default build schedules it: both go through
+    ``schedule_kernel``. The refusals above are the build's, not ``apply_tiling``'s, so a
+    filter that asked ``apply_tiling`` alone agreed with the build only as long as the
+    assembly happened to refuse the same tilings first."""
+    from collections import Counter
+
+    import cleave.lang as cl
+    import cleave.schedule as schedule
     from cleave.core.errors import ScheduleRejected
-    from cleave.schedule import search_tiling
+    from cleave.frontend import trace
+    from cleave.pipeline import plans
+    from cleave.pipeline.superopt import GraphSet
     from cleave.schedule import tiling
-    from cleave.schedule.streaming import streaming_accept
     from tests import _explicit_softmax as X
 
-    # exp(x - max(x)) / sum: its divide reads the exp next to the sum, outside the sum's
-    # loop: every tiling that loops the row is refused, every one that is served holds it whole
-    ir = X.streamed_ir(X.softmax_rows, dict(R=64, C=1024))
-    accept = streaming_accept(ir)
-    cands = search_tiling(ir, topk=1000)
-    kept = [accept(c) for c in cands]
-    assert kept == [_build(c)[0] is not None for c in cands]
-    served = [c for c, ok in zip(cands, kept) if ok]
-    assert served and len(served) < len(cands)
+    monkeypatch.setenv("CLEAVE_CACHE_ROOT", str(tmp_path))  # the second pass stores what it finds
+    (graph,) = list(GraphSet.identity(trace(getattr(X, program), shapes, cl.f16)))
+    (ir,) = plans.lower(graph)
+
+    # every candidate the search asks its filter about, with the answer
+    asked, search_tiling = [], schedule.search_tiling
+
+    def listening(flat_graph, *, repair, **kw):
+        def heard(cand):
+            asked.append((cand, repair(cand)))
+            return asked[-1][1]
+
+        return search_tiling(flat_graph, repair=heard, **kw)
+
+    monkeypatch.setattr(schedule, "search_tiling", listening)
+    rejected = Counter()
+    kept = plans._search(ir, 1000, False, None, rejected)
+    assert [ok for _, ok in asked] == [_build(c)[0] is not None for c, _ in asked]
+    served = [c for c, ok in asked if ok]
+    assert served and len(served) < len(asked)
+    assert len(kept) == len(served) and all(a is b for a, b in zip(kept, served))
+    assert any(c.conflicts for c in served) == repaired
+    assert sum(rejected.values()) == len(asked) - len(served)
+    # the build's own refusals (above) are among them: ``apply_tiling`` built those tilings
+    own = Counter({reason: n for reason, n in rejected.items() if STEP in reason or ROW in reason})
+    assert own and len(own) < len(rejected)
 
     # By construction: whatever the build's own check refuses, the filter refuses, for
     # the same reason.
@@ -391,9 +423,16 @@ def test_the_softmax_accept_filter_schedules_as_the_build_does(monkeypatch):
         raise ScheduleRejected("probe: no kernel for this graph")
 
     monkeypatch.setattr(tiling, "refuse_unit_extents", refuse_everything)
-    probe = streaming_accept(ir)
-    assert not any(probe(c) for c in served)
-    assert dict(probe.reasons) == {"probe: no kernel for this graph": len(served)}
+    n_asked = len(asked)
+    del asked[:]
+    probed = Counter()
+    assert plans._search(ir, 1000, False, None, probed) == []
+    assert len(asked) == n_asked and not any(ok for _, ok in asked)
+    # what is turned down before the build's own check (by the tile maps, by the assembly)
+    # keeps its reason; every tiling ``apply_tiling`` builds, served before or not, is
+    # refused by the probe
+    assert probed == rejected - own + Counter(
+        {"probe: no kernel for this graph": len(served) + sum(own.values())})
     assert {_build(c) for c in served} == {(None, "probe: no kernel for this graph")}
 
 

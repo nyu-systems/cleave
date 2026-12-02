@@ -8,10 +8,12 @@ third; nothing else tells a saved kernel that it is stale.
 
 This pins the text (by digest) of a few kernels of ``cl.softmax`` programs (the max in the
 flat graph), next to the ``SCHEMA`` they were generated under. They are identity graphs
-(lowered as traced, with the update rules ``plans.lower`` derives; no search), one tiling
-each: a tile that holds the row whole (the flat graph's own max), a loop that carries the
-max, both of one graph, and a carried max over accumulators wide enough that the lazy form of
-the hand-derived pass rescaled them only when the max moved (here: every iteration).
+(lowered as traced; no superoptimizer search), one tiling each of those the pipeline's
+tiling search keeps (``plans._search``: a tiling whose tile maps conflict carries the repair
+the second pass finds for it): a tile that holds the row whole (the flat graph's own max), a
+loop that carries the max, both of one graph, and a carried max over accumulators wide
+enough that the lazy form of the hand-derived pass rescaled them only when the max moved
+(here: every iteration).
 When a digest moves, the test fails until ``SCHEMA`` is above the pinned value and the new
 digests are pinned with it.
 
@@ -29,11 +31,11 @@ pytest.importorskip("tilelang")
 import cleave.lang as cl
 from cleave.pipeline import cache
 from cleave.runtime.compile import build_candidate_code
-from cleave.pipeline.plans import lower
+from cleave.pipeline.plans import _search, lower
 from cleave.pipeline.superopt import GraphSet
 from cleave.frontend import trace
-from cleave.schedule import apply_tiling, search_tiling
-from cleave.schedule.streaming import sites, streaming_accept
+from cleave.schedule.repair import sites
+from cleave.schedule.tiling import schedule_kernel
 
 from tests import _explicit_softmax as X
 
@@ -86,6 +88,12 @@ KERNELS = {
 # hand-derived pass's lazy form rescaled only when the max moved; here it is rescaled every
 # iteration.
 OUTPUT_TILE = {"flash_wide_values/looped": [1, 64, 512]}
+# name -> the steps of the pinned tiling, where it is not the first one of its kind: the sum
+# over the queries at its extent, which is how the loop over the keys holds it whatever step
+# its map gives it. The steps algorithm now offers that sum every step under its max (it
+# stepped with the max, and those tilings were refused), so the maps with it at 1 .. 32 come
+# first, with this very text.
+STEPS = {"attention_over_queries_skv1024/one-tile": [32, 64, 64, 32]}
 
 # The SCHEMA these digests were generated under, and the digests. Re-pin both together.
 # (A bump that changes none of these eight texts leaves both as they are.) Pinned again at
@@ -107,12 +115,17 @@ PINNED = {
 }
 
 
-def _kind(tiled) -> str:
-    """``looped`` where a loop carries the max (one site), ``one-tile`` where the tile holds
-    the row whole and the flat graph's own max stands (no site)."""
-    found = sites(tiled)
-    assert len(found) <= 1, found
+def _kind(cand) -> str:
+    """``looped`` where a loop carries the max (the tile maps of the tiling had the conflict,
+    and the graph the build schedules has its one site), ``one-tile`` where the tile holds
+    the row whole and the flat graph's own max stands (no conflict, no site)."""
+    found = sites(schedule_kernel(cand))
+    assert len(found) <= 1 and len(found) == len(cand.conflicts), (found, cand.conflicts)
     return "looped" if found else "one-tile"
+
+
+def _steps(cand) -> list:
+    return [int(x) for v in cand.rstep_map.values() for x in (v.values() if v else ())]
 
 
 def _lowered(fn, shapes, dtype=cl.f16):
@@ -123,22 +136,23 @@ def _lowered(fn, shapes, dtype=cl.f16):
 
 def digests() -> dict:
     """``name -> (tiling label, digest of the generated text)``: for each kernel the first
-    128-thread tiling the accept filter keeps that serves the softmax the named way (with
-    the output tile of ``OUTPUT_TILE``, where one is named)."""
+    128-thread tiling the pipeline's search keeps (``plans._search``: every conflict of it
+    repaired by the second pass, and scheduled by the build) that serves the softmax the
+    named way (with the output tile of ``OUTPUT_TILE`` and the steps of ``STEPS``, where
+    they are named)."""
     out = {}
     for name, (fn, shapes, case) in KERNELS.items():
         ir = _lowered(fn, shapes)
-        accept = streaming_accept(ir)
-        assert ir.nodes and accept is not None, f"{name}: no streaming obstacle"
-        for cand in search_tiling(ir, topk=1000, accept=accept):
+        assert X.maxes(ir), f"{name}: no max in the flat graph"
+        for cand in _search(ir, 1000, False, None):
             tile = OUTPUT_TILE.get(name, list(cand.output_tile))
+            steps = STEPS.get(name, _steps(cand))
             if (cand.n_threads == 128 and list(cand.output_tile) == tile
-                    and _kind(apply_tiling(cand)) == case):
+                    and _steps(cand) == steps and _kind(cand) == case):
                 break
         else:
-            raise AssertionError(f"{name}: no {case} tiling among the accepted candidates")
-        steps = [int(x) for v in cand.rstep_map.values() for x in (v.values() if v else ())]
-        label = f"tile={list(cand.output_tile)} rstep={steps}"
+            raise AssertionError(f"{name}: no {case} tiling among the tilings the search keeps")
+        label = f"tile={list(cand.output_tile)} rstep={_steps(cand)}"
         text = build_candidate_code(cand)
         out[name] = (label, hashlib.sha256(text.encode()).hexdigest()[:16])
     return out

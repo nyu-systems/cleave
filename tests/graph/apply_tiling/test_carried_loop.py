@@ -1,20 +1,25 @@
-"""The assembly of a carried max on tiled graphs: ``cleave.schedule.streaming`` (CPU).
+"""The repair of a loop under a max on tiled graphs: ``cleave.schedule.repair`` (CPU).
 
-The flat graph keeps the stable softmax as it is written, ``exp(x - max(x)) / sum``. Where
-a reduction loops under that max, ``apply_tiling`` builds the loop it always built and ends
-with :func:`~cleave.schedule.streaming.assemble`: the max becomes carried state of the loop
-(started at ``-FLT_MAX``, snapshot before it folds in the tile), and every accumulator under
-it is multiplied by the factor of its update rule right before its own macro. Where
-the row is whole in one tile, the flat graph's own max is right as it stands and nothing is
-assembled: a tiling that steps none of the loops of a record does not use it
-(``tiling.records_in_use``), and schedules the flat graph without it. The records are put on the max by ``tests/_explicit_softmax.py``, keyed by the
-graph itself, as lowering writes them after the search.
+The flat graph keeps the stable softmax as it is written, ``exp(x - max(x)) / sum``. A
+tiling that steps a reduction under that max has tile maps that disagree (a conflict,
+``schedule.conflicts``) and carries a repair for it (``TileDict.repairs``). ``apply_tiling``
+builds the loop it always built and ends with :func:`~cleave.schedule.repair.assemble`,
+which writes the state of that loop out (``X_prev``, the nodes of each update, ``X_new``:
+``Graph.feedback``); ``schedule_kernel`` folds it in place
+(:func:`~cleave.schedule.repair.fuse_loop_state`): the max becomes carried state of the
+loop (started at ``-FLT_MAX``, snapshot before it folds in the tile), and every accumulator
+under it is multiplied by the factor of its update right before its own macro. Where the
+row is whole in one tile there is no conflict: the flat graph's own max is right as it
+stands and nothing is assembled. The repairs are written by hand
+(``tests/_explicit_softmax.py``), keyed by the graph itself, as the second pass finds them.
 
 Pinned here: the hook and what it leaves alone, the carried tier and its text, the returned
 max, the one-tile tilings, the tiers the tiler builds, the properties (idempotent, clones,
-hash seed), lowering without a GPU, and every refusal a tiling can be refused for (L1-L14).
+hash seed), lowering without a GPU, and every refusal a tiling can be refused for (L1-L15,
+and C1, C2 for a step map in which the max does not step with its loop).
 """
 
+import copy
 import dataclasses
 import json
 import os
@@ -32,14 +37,16 @@ pytest.importorskip("tvm")
 
 from tilelang.carver.roller.node import Edge
 
-import cleave.schedule.streaming as stream
+import cleave.schedule.repair as stream
 from cleave.codegen import TilelangCodeGen, passes
 from cleave.core.errors import ScheduleRejected
-from cleave.ir.graph import AccumEdge, GraphNode, Iterator
+from cleave.ir.graph import AccumEdge, GraphNode, Iterator, StatePrev
 from cleave.ir.graph_utils import graph_tiers, tmap_by_name
-from cleave.ir.ops import NEG_FLT_MAX, Copy, Exp, Matmul, ReduceMax, ReduceSum, Sub
+from cleave.ir.ops import NEG_FLT_MAX, Copy, Exp, Matmul, Max, ReduceMax, ReduceSum, Sub
+from cleave.ir.update_rule import rescaled
 from cleave.runtime.compile import build_candidate_code
 from cleave.schedule import apply_tiling, search_tiling
+from cleave.schedule.tiling import schedule_kernel
 
 from tests import _explicit_softmax as X
 from tests._lowering import lower_to_cuda
@@ -57,17 +64,24 @@ def _steps(cand) -> dict:
     return {n.name: int(next(iter(v.values()))) for n, v in cand.rstep_map.items() if v}
 
 
+def _proposed(ir, **kw) -> list:
+    """Every tiling the policy proposes for ``ir``, each conflict with the repair ``ir.hand``
+    names (``X.repairer``). Nothing is built: a tiling the loop cannot carry its max in is
+    still in the list."""
+    return search_tiling(ir, topk=1000, repair=X.repairer(ir, build=False), **kw)
+
+
 def _pick(ir, tile, threads=128, **steps):
     """The candidate with this output tile, thread count and reduction steps (by name)."""
-    for cand in search_tiling(ir, topk=1000):
+    for cand in _proposed(ir):
         if list(cand.output_tile) == tile and cand.n_threads == threads and _steps(cand) == steps:
             return cand
     raise AssertionError(f"no candidate tile={tile} threads={threads} steps={steps}")
 
 
 def _attention(fn, shapes, *refused):
-    """A lowered attention graph with its record, and its nodes by role."""
-    ir = X.streamed_ir(fn, shapes, *refused)
+    """A lowered attention graph with the repair of its conflict, and its nodes by role."""
+    ir = X.repaired_ir(fn, shapes, *refused)
     matmuls = [n for n in ir.nodes if type(n) is Matmul]
     return SimpleNamespace(
         ir=ir,
@@ -97,8 +111,12 @@ def _names(tiled):
             for tier, owner in graph_tiers(tiled)]
 
 
+def _operands(node) -> list:
+    return [e.src_node for e in sorted(node.inputs, key=lambda e: e.dst_id)]
+
+
 def _unassembled(cand, monkeypatch):
-    """The tiled graph as the tiler alone builds it, the record still on the tiled max:
+    """The tiled graph as the tiler alone builds it, the repair still on the tiled max:
     what ``assemble`` is handed by ``apply_tiling``, open to doctoring."""
     with monkeypatch.context() as patch:
         patch.setattr(stream, "assemble", lambda tiled, flat_graph=None: tiled)
@@ -106,7 +124,7 @@ def _unassembled(cand, monkeypatch):
 
 
 def _code(tiled) -> str:
-    """The passes and codegen ``build_candidate_code`` runs after ``apply_tiling``."""
+    """The passes and codegen ``build_candidate_code`` runs after ``schedule_kernel``."""
     g = passes.annotate_args(tiled, is_main=True)
     g = passes.annotate_tinfo(g, is_main=True)
     g = passes.annotate_tc_layout(g)
@@ -132,6 +150,15 @@ def _retile(tier, node, *, shape=None, tile=None):
         it.offset, shape=it.shape if shape is None else shape,
         tile_size=it.tile_size if tile is None else tile, axes=it.axes,
     )
+
+
+def _no_state(tiled) -> bool:
+    """Whether no tier of ``tiled`` has loop state, written out or folded in place."""
+    return not any(
+        tier.feedback or tier.lag_nodes or tier.accum_scale
+        or [n for n in tier.nodes
+            if n.name.endswith(("_prev", "_new", "_scaled", "_upd0", "_upd1"))]
+        for tier, _ in graph_tiers(tiled))
 
 
 @pytest.fixture(scope="module")
@@ -164,37 +191,38 @@ def returned():
 # ---------------------------------------------------------------------- the hook, and off
 
 
-def test_a_graph_without_a_record_never_reaches_the_assembly(monkeypatch):
+def test_a_tiling_without_a_conflict_never_reaches_the_repair(monkeypatch):
     ir = X.lowered(X.flash_attention, SMALL)
-    assert not stream.recorded(ir)
 
     def tripwire(*args, **kwargs):
-        raise AssertionError("the assembly ran on a graph without a record")
+        raise AssertionError("the repair ran on a tiling without a conflict")
 
-    monkeypatch.setattr(stream, "assemble", tripwire)
-    monkeypatch.setattr(stream, "carry_early", tripwire)
+    for hook in ("assemble", "carry_early", "fuse_loop_state"):
+        monkeypatch.setattr(stream, hook, tripwire)
+    # searched without a repair: the tilings whose tile maps agree
     cands = search_tiling(ir, topk=1000)
-    assert cands
+    assert cands and not any(c.conflicts for c in cands)
     for cand in cands:
-        try:
-            tiled = apply_tiling(cand)
-        except ScheduleRejected:
-            continue  # the pin is kept: what the tiler refuses, it refuses as before
-        for tier, _ in graph_tiers(tiled):
-            assert not tier.lag_nodes and not tier.accum_scale
-            assert not [n for n in tier.nodes if n.name.endswith(("_prev", "_upd0", "_upd1"))]
+        for build in (apply_tiling, schedule_kernel):
+            try:
+                tiled = build(cand)
+            except ScheduleRejected:
+                continue  # what the tiler refuses, it refuses as before
+            assert _no_state(tiled)
 
 
-def test_the_engine_is_not_even_imported_for_a_graph_without_a_record(tmp_path):
+def test_the_engine_is_not_even_imported_by_the_tiler(tmp_path):
     """Tiling a graph is the scheduler's business: the update search is not loaded for it,
-    with or without a max in the graph."""
+    with or without a max in the graph, and not for a loop that is handed its repair."""
     script = (
         "import sys\n"
         "from cleave.schedule import apply_tiling, search_tiling\n"
+        "from cleave.schedule.tiling import schedule_kernel\n"
         "from tests._graphs import mha_bhsd_graph\n"
         "from tests import _explicit_softmax as X\n"
+        "shapes = dict(H=32, SQ=64, SKV=256, D=64)\n"
         "for ir in (mha_bhsd_graph(1, 32, 4096, 4096, 64),\n"
-        "           X.lowered(X.flash_attention, dict(H=32, SQ=64, SKV=256, D=64))):\n"
+        "           X.lowered(X.flash_attention, shapes)):\n"
         "    cands = search_tiling(ir, topk=4)\n"
         "    assert cands\n"
         "    for c in cands:\n"
@@ -202,6 +230,11 @@ def test_the_engine_is_not_even_imported_for_a_graph_without_a_record(tmp_path):
         "            apply_tiling(c)\n"
         "        except Exception as e:\n"
         "            assert type(e).__name__ == 'ScheduleRejected', e\n"
+        "looped = [c for c in X.candidates(X.repaired_ir(X.flash_attention, shapes), topk=4)\n"
+        "          if c.conflicts]\n"
+        "assert looped\n"
+        "for c in looped:\n"
+        "    schedule_kernel(c)\n"
         "loaded = [m for m in ('cleave.pipeline.update',) if m in sys.modules]\n"
         "assert not loaded, loaded\n"
     )
@@ -214,13 +247,13 @@ def test_the_engine_is_not_even_imported_for_a_graph_without_a_record(tmp_path):
     assert proc.returncode == 0, proc.stderr[-2000:]
 
 
-def test_assemble_returns_a_graph_without_a_record_as_it_came(small, monkeypatch):
+def test_assemble_returns_a_graph_without_a_repair_as_it_came(small, monkeypatch):
     tiled = _unassembled(small.looped, monkeypatch)
-    _find(tiled, small.max.name)[2].streaming = None
+    _find(tiled, small.max.name)[2].repair = None
     before = _names(tiled)
 
     def tripwire(graph):
-        raise AssertionError("a graph without a record was opened for editing")
+        raise AssertionError("a graph without a repair was opened for editing")
 
     monkeypatch.setattr(stream, "edit_graph", tripwire)
     assert stream.assemble(tiled, small.ir) is tiled
@@ -232,7 +265,7 @@ def test_assemble_returns_a_graph_without_a_record_as_it_came(small, monkeypatch
 
 def test_carried_tier(prefill):
     m, rowsum, value = prefill.max, prefill.rowsum, prefill.value
-    tiled = apply_tiling(prefill.cand)
+    tiled = schedule_kernel(prefill.cand)
     (loop, owner), = _loops(tiled)
     carried = _find(tiled, m.name)[2]
     m_prev, step, alpha = (_find(tiled, f"{m.name}_{s}")[2] for s in ("prev", "upd0", "upd1"))
@@ -244,8 +277,9 @@ def test_carried_tier(prefill):
         rowsum.name: alpha.name, value.name: alpha.name}
     assert all(f is alpha for f in loop.accum_scale.values())
     assert owner.get_shape(2) == carried.get_shape(0)
+    assert not loop.feedback  # folded in place: nothing is left written out
 
-    # wiring: the max and the shifted scores are the flat graph's; the repair is the rule's
+    # wiring: the max and the shifted scores are the flat graph's; the repair is the update's
     scores = carried.inputs[0].src_node
     assert scores.name == "div_4" and scores.out_dtype == "float32"
     shifted = _find(tiled, "sub_6")[2]
@@ -262,22 +296,43 @@ def test_carried_tier(prefill):
     assert ReduceMax.carry_init == NEG_FLT_MAX
     assert all(getattr(acc, "accum_init", None) is None for acc in loop.accum_nodes[:2])
 
-    # the record is consumed on the tiled node; the flat graph keeps it and gains nothing
-    site = carried.streamed
-    assert carried.streaming is None and m.streaming is not None
+    # the repair is consumed on the tiled node; the candidate keeps it, and the flat graph
+    # has none and gains nothing
+    site = carried.site
+    assert carried.repair is None and prefill.cand.repairs[m.name] is not None
     assert site == stream.Site(m.name, owner.name, axis=1, extent=4096, block=4096, step=32,
                                repaired=(rowsum.name, value.name))
     assert stream.sites(tiled) == [site]
     assert not [n for n in prefill.ir.nodes if n.name.startswith(f"{m.name}_")]
+    assert "repair" not in vars(m) and "site" not in vars(m)
     assert m.accum_init == -float("inf") and "accum_init" not in vars(m)
+
+    # what ``apply_tiling`` hands over: the same loop with its state written out
+    explicit = apply_tiling(prefill.cand)
+    (loop, _), = _loops(explicit)
+    states = (rowsum.name, value.name, m.name)
+    assert [n.name for n in loop.accum_nodes] == [f"{s}_new" for s in states]
+    assert {new.name: prev.name for new, prev in loop.feedback.items()} == {
+        f"{s}_new": f"{s}_prev" for s in states}
+    assert all(type(prev) is StatePrev and not prev.inputs for prev in loop.feedback.values())
+    assert {prev.name: prev.init for prev in loop.feedback.values()} == {
+        f"{rowsum.name}_prev": None, f"{value.name}_prev": None, f"{m.name}_prev": NEG_FLT_MAX}
+    m_new = _find(explicit, f"{m.name}_new")[2]
+    assert type(m_new) is Max and [n.name for n in _operands(m_new)] == [f"{m.name}_prev", m.name]
+    # the tile is shifted by the new max, and the old one is rescaled away from it
+    assert _operands(_find(explicit, "sub_6")[2])[1] is m_new
+    assert [n.name for n in _operands(_find(explicit, f"{m.name}_upd0")[2])] == [
+        f"{m.name}_prev", f"{m.name}_new"]
+    assert not loop.lag_nodes and not loop.accum_scale
+    assert stream.sites(explicit) == [site]
 
 
 def test_carried_kernel_text(prefill):
     m, l, o = prefill.max.name, prefill.rowsum.name, prefill.value.name
     code = build_candidate_code(prefill.cand)
-    owner = _loops(apply_tiling(prefill.cand))[0][1].name
+    owner = _loops(schedule_kernel(prefill.cand))[0][1].name
     # per iteration: snapshot, fold the tile's max in, the flat graph's shift and exp, the
-    # rule's factor, and each accumulator repaired right before it accumulates
+    # update's factor, and each accumulator repaired right before it accumulates
     calls = [re.sub(r"PlaceHolder_\w+", "P", c) for c in _macro_calls(code, f"{owner}_iter")]
     assert calls[2:] == [
         f"ukernel_copy_1dims_rr(t_{m}, t_{m}_prev)",
@@ -300,11 +355,11 @@ def test_carried_kernel_text(prefill):
 
 
 def test_carried_over_the_first_non_batch_axis():
-    ir = X.streamed_ir(X.column_average, COLUMN)
+    ir = X.repaired_ir(X.column_average, COLUMN)
     (m,) = X.maxes(ir)
     sums = [n for n in ir.nodes if type(n) is ReduceSum]
     cand = _pick(ir, [1, 64], **{m.name: 32, **{n.name: 32 for n in sums}})
-    tiled = apply_tiling(cand)
+    tiled = schedule_kernel(cand)
     loop, owner, carried = _find(tiled, m.name)
     shifted = _find(tiled, "sub_3")[2]
     (site,) = stream.sites(tiled)
@@ -325,7 +380,7 @@ def test_a_returned_max_is_carried_not_duplicated(returned):
     float32 statistic) is what leaves the kernel, stored in the dtype the program returns
     it in; no second max."""
     m = returned.max.name
-    tiled = apply_tiling(returned.cand)
+    tiled = schedule_kernel(returned.cand)
     (loop, owner), = _loops(tiled)
     carried = _find(tiled, m)[2]
     assert sum(type(n) is ReduceMax for t, _ in graph_tiers(tiled) for n in t.nodes) == 1
@@ -336,6 +391,10 @@ def test_a_returned_max_is_carried_not_duplicated(returned):
     outputs = [n for n in tiled.nodes if n.is_output()]
     assert [str(n.get_dtype(0)) for n in outputs] == ["float16", "float16"]
     assert carried.out_dtype == "float32" and outputs[1].inputs[0].src_node.name == owner.name
+    # written out, what leaves the loop for that output is the max's new value
+    explicit = apply_tiling(returned.cand)
+    (edge,) = [n for n in explicit.nodes if n.is_output()][1].inputs
+    assert isinstance(edge, AccumEdge) and edge.accum_node.name == f"{m}_new"
     code = build_candidate_code(returned.cand)
     assert f"T.fill(t_{m}, -3.4028234663852886e38)" in _calls(code, "main_kernel_iter")
     assert f"ukernel_copy_1dims_rr(t_{m}, t_{m}_prev)" in _macro_calls(code, f"{owner.name}_iter")
@@ -350,13 +409,11 @@ def test_one_tile(small):
     tier, owner, node = _find(tiled, m.name)
     assert tier is tiled and owner is None  # the whole row is in the block's tile
     assert stream.sites(tiled) == []
-    # nothing assembled: the tiling uses no record (it steps no loop of the max), so the
-    # tiled max has none and starts at the identity; the flat graph keeps its record
-    assert node.streaming is None and "accum_init" not in vars(node)
-    assert small.max.streaming is not None
-    for t, _ in graph_tiers(tiled):
-        assert not t.lag_nodes and not t.accum_scale
-        assert not [n for n in t.nodes if n.name.endswith(("_prev", "_upd0", "_upd1"))]
+    # nothing assembled: the tiling has no conflict (it steps no loop under the max), so
+    # the tiled max has no repair and starts at the identity
+    assert not small.one_tile.conflicts and not small.one_tile.repairs
+    assert getattr(node, "repair", None) is None and "accum_init" not in vars(node)
+    assert _no_state(tiled) and _no_state(schedule_kernel(small.one_tile))
 
     main = _macro_calls(build_candidate_code(small.one_tile), "main_kernel_iter")
     at = main.index(f"ukernel_reduce_max_axis2_rr_clear(t_div_4, t_{m.name})")
@@ -370,9 +427,10 @@ def test_one_tile(small):
 def test_one_tile_reads_a_loop_accumulator_through_an_accum_edge():
     """``softmax(q @ k.mT) @ v`` in traced order: with QK^T looped over D the max and the
     shifted scores read an accumulator of that loop, both through an ``AccumEdge``. (The
-    traced order keeps its pin: only the tilings that hold the row whole build.)"""
+    traced order has no repair: only the tilings that hold the row whole build.)"""
     a = _attention(X.unscaled_attention, SMALL, X.NO_RULE, X.NO_RULE)
-    cands = search_tiling(a.ir, topk=1000)
+    repair = X.repairer(a.ir, build=False)
+    cands = search_tiling(a.ir, topk=1000, repair=repair)
     built = []
     for cand in cands:
         try:
@@ -381,7 +439,10 @@ def test_one_tile_reads_a_loop_accumulator_through_an_accum_edge():
             pass
     # (64 query rows have no 256-thread tiling: the value matmul would read 8 rows a warp
     # of the exp's registers, TCPolicy._register_operand_layout_conflict)
-    assert len(built) == 4 and len(cands) == 16
+    # 16 tilings as before; the 12 that loop under the max are rejected with the engine's
+    # reason instead of being refused by the tiler
+    assert len(built) == 4 and len(cands) == 4
+    assert repair.reasons == {a.ir.hand[a.max.name]: 12}
     through_loop = 0
     for cand, tiled in built:
         m = _find(tiled, a.max.name)[2]
@@ -398,7 +459,7 @@ def test_one_tile_reads_a_loop_accumulator_through_an_accum_edge():
 
 
 def test_one_tile_over_the_first_axis():
-    ir = X.streamed_ir(X.column_average_2d, dict(K=256, N=1024))
+    ir = X.repaired_ir(X.column_average_2d, dict(K=256, N=1024))
     (m,) = X.maxes(ir)
     sums = [n for n in ir.nodes if type(n) is ReduceSum]
     cand = _pick(ir, [32], **{m.name: 256, **{n.name: 256 for n in sums}})
@@ -428,10 +489,10 @@ def test_the_max_is_emitted_with_the_dim_of_the_sums_next_to_it(fn, shapes, kind
     """The max is a reduction over the softmax axis like the sums in its tier and gets its
     emitted ``dim`` the way they get theirs (``rebase_reduction_axis``, on the tile its
     operand is stored in): in every tiling that builds, looped or not, the two agree."""
-    ir = X.streamed_ir(fn, shapes)
+    ir = X.repaired_ir(fn, shapes)
     (m,) = X.maxes(ir)
     seen = set()
-    for cand in search_tiling(ir, topk=1000):
+    for cand in _proposed(ir):
         try:
             tiled = apply_tiling(cand)
         except ScheduleRejected:
@@ -450,14 +511,14 @@ def test_a_loop_tile_of_one_column_is_refused_as_a_single_row():
     """A loop tier carries the dims its block stores. Where a block holds one column of a
     column softmax, the tile of the max is empty of rows: the axis is found where the tile
     says it is (``Iterator.position``), and the refusal says what is wrong with the tiling."""
-    ir = X.streamed_ir(X.column_average, COLUMN)
+    ir = X.repaired_ir(X.column_average, COLUMN)
     (m,) = X.maxes(ir)
     reasons, single = Counter(), None
-    for cand in search_tiling(ir, topk=1000):
+    for cand in _proposed(ir):
         try:
             apply_tiling(cand)
         except ScheduleRejected as e:
-            reasons[stream._reason_key(e)] += 1
+            reasons[stream.reason_key(e)] += 1
             if "holds a single row" in str(e):
                 single = single or cand
     assert reasons == {
@@ -468,25 +529,37 @@ def test_a_loop_tile_of_one_column_is_refused_as_a_single_row():
     assert single is not None
 
 
-def test_added_nodes_say_which_dims_their_tiles_carry(small, monkeypatch):
+def test_added_nodes_say_which_dims_their_tiles_carry(small):
     """A loop tier's ``Iterator`` records the dims it carries (``axes``). The nodes the
-    assembly adds are row vectors like the max and carry what it carries."""
-    column = X.streamed_ir(X.column_average, COLUMN)
+    assembly adds for the max are row vectors like the max and carry what it carries; the
+    ones it adds for an accumulator are tiled like the accumulator."""
+    column = X.repaired_ir(X.column_average, COLUMN)
     (cm,) = X.maxes(column)
     sums = [n for n in column.nodes if type(n) is ReduceSum]
     looped = [
         (small.max.name, small.looped),  # (H, SQ, SKV): the softmax axis is the last one
         (cm.name, _pick(column, [1, 64], **{cm.name: 32, **{n.name: 32 for n in sums}})),
     ]
+
+    def same(its, added, like):
+        assert its[added].axes == its[like].axes
+        assert tuple(its[added].tile_size) == tuple(its[like].tile_size)
+        assert tuple(its[added].shape) == tuple(its[like].shape)
+
     for name, cand in looped:
-        tiled = apply_tiling(cand)
-        tier, owner, _ = _find(tiled, name)
-        its = tmap_by_name(tier)
-        assert owner is not None and its[name].axes == (1,)
-        for added in ("prev", "upd0", "upd1"):
-            it = its[f"{name}_{added}"]
-            assert it.axes == its[name].axes and tuple(it.tile_size) == tuple(its[name].tile_size)
-            assert tuple(it.shape) == tuple(its[name].shape)
+        # written out (``apply_tiling``), then folded in place (``schedule_kernel``)
+        for tiled, added in ((apply_tiling(cand), ("prev", "new", "upd0", "upd1")),
+                             (schedule_kernel(cand), ("prev", "upd0", "upd1"))):
+            tier, owner, _ = _find(tiled, name)
+            its = tmap_by_name(tier)
+            assert owner is not None and its[name].axes == (1,)
+            for suffix in added:
+                same(its, f"{name}_{suffix}", name)
+            under = [new.name[: -len("_new")] for new in tier.feedback if new.name != f"{name}_new"]
+            assert len(under) == (2 if tier.feedback else 0)
+            for state in under:  # an accumulator under the max: rescaled, then added to
+                for suffix in ("prev", "scaled", "new"):
+                    same(its, f"{state}_{suffix}", state)
     # the main tier's tiles are over every dim and record nothing
     tiled = apply_tiling(small.one_tile)
     tier, owner, _ = _find(tiled, small.max.name)
@@ -498,13 +571,13 @@ def test_a_unit_batch_dim_leads_like_any_other():
     element ``[i, ..]`` by factor element ``[i]``), which is read off where each output dim
     comes from. A unit dim comes from nowhere -- one head, a batch of one (MLA decode) --
     on both sides, and is the same dim: every looped tiling is assembled."""
-    ir = X.streamed_ir(X.flash_attention, dict(H=1, SQ=64, SKV=256, D=64))
+    ir = X.repaired_ir(X.flash_attention, dict(H=1, SQ=64, SKV=256, D=64))
     (m,) = X.maxes(ir)
     assert int(m.get_shape()[0]) == 1
     built = Counter()
-    for cand in search_tiling(ir, topk=1000):
+    for cand in _proposed(ir):
         try:
-            tiled = apply_tiling(cand)
+            tiled = schedule_kernel(cand)
         except ScheduleRejected as e:
             raise AssertionError(f"refused: {e}") from e
         built["looped" if stream.sites(tiled) else "one tile"] += 1
@@ -515,7 +588,7 @@ def test_a_max_of_logits_in_storage_reads_them_as_stored():
     """``softmax(x) @ v`` with ``x`` an fp16 input: the max reads storage and is float32;
     the subtraction and the exp are float32 compute nodes of the flat graph, so nothing has
     to be rebuilt for the carried form."""
-    ir = X.streamed_ir(X.flash_rows, dict(R=256, C=4096, D=64))
+    ir = X.repaired_ir(X.flash_rows, dict(R=256, C=4096, D=64))
     (m,) = X.maxes(ir)
     (exp,) = X.exps(ir)
     assert (m.dtype, m.out_dtype) == ("float16", "float32")
@@ -524,7 +597,7 @@ def test_a_max_of_logits_in_storage_reads_them_as_stored():
     # (the policy starts a max of 16-bit logits where its read fills a transaction, 64
     # keys, and what loops with it starts there too)
     cand = _pick(ir, [128, 64], **{m.name: 64, **{n.name: 64 for n in reducers}})
-    tiled = apply_tiling(cand)
+    tiled = schedule_kernel(cand)
     (site,) = stream.sites(tiled)
     tier, _, node = _find(tiled, m.name)
     assert node.inputs[0].src_node.is_placeholder() and _find(tiled, exp.name)[2].dtype == "float32"
@@ -541,6 +614,11 @@ def test_idempotent(small, which):
     tiled = apply_tiling(cand)
     before = _names(tiled)
     assert stream.assemble(tiled, small.ir) is tiled and _names(tiled) == before
+    assert stream.fuse_loop_state(tiled) is tiled
+    folded = _names(tiled)
+    assert (folded == before) == (which == "one_tile")
+    assert stream.fuse_loop_state(tiled) is tiled and _names(tiled) == folded
+    assert stream.assemble(tiled, small.ir) is tiled and _names(tiled) == folded
     assert _code(tiled) == build_candidate_code(cand)
 
 
@@ -548,7 +626,9 @@ def test_idempotent(small, which):
 def test_clone_generates_the_same_text(small, which):
     tiled = apply_tiling(getattr(small, which))
     clone = tiled.clone()
-    assert _code(clone) == _code(tiled)
+    # the state that is written out is the clone's own (``Graph.feedback`` names its
+    # nodes): each graph is folded by itself, the clone first
+    assert _code(stream.fuse_loop_state(clone)) == _code(stream.fuse_loop_state(tiled))
 
 
 _SEED_SCRIPT = """
@@ -564,7 +644,9 @@ for name, fn, shapes, refused in (
     ("rows", X.flash_rows, dict(R=256, C=4096, D=64), ()),
     ("softmax", X.softmax_rows, dict(R=64, C=1024), ()),
 ):
-    for i, cand in enumerate(search_tiling(X.streamed_ir(fn, shapes, *refused), topk=1000)):
+    ir = X.repaired_ir(fn, shapes, *refused)
+    cands = search_tiling(ir, topk=1000, repair=X.repairer(ir, build=False))
+    for i, cand in enumerate(cands):
         try:
             code = build_candidate_code(cand)
         except ScheduleRejected as e:
@@ -581,9 +663,9 @@ def test_text_does_not_depend_on_the_hash_seed(tmp_path):
     nodes by structure: an edit that leaves one of them keyed by a stale hash loses the
     entry, or not, depending on the process hash seed. Every candidate of three graphs --
     an attention whose max reads a float32 tile, one whose max reads fp16 storage, and a
-    returned softmax, whose every looped tiling is refused (its exp is read next to the
-    row sum, outside the loop) -- generates the same text, or is refused alike, under three
-    seeds."""
+    returned softmax, whose every tiling that loops the row is rejected before it gets here
+    (its exp is read next to the row sum, outside the loop) -- generates the same text, or
+    is refused alike, under three seeds."""
     env = dict(os.environ, CUDA_VISIBLE_DEVICES="", CLEAVE_CACHE_ROOT=str(tmp_path))
     env["PYTHONPATH"] = os.pathsep.join(
         [str(ROOT), str(ROOT / "python"), env.get("PYTHONPATH", "")]
@@ -609,15 +691,20 @@ def test_text_does_not_depend_on_the_hash_seed(tmp_path):
 
 
 def test_every_assembly_builds_its_own_nodes(small):
-    """Two tilings of one flat graph get distinct carried state; the flat graph and its
-    record are left as they were."""
+    """Two tilings of one flat graph get distinct loop state; the flat graph and the
+    candidate's repair are left as they were."""
+    repair = small.looped.repairs[small.max.name]
     first, second = apply_tiling(small.looped), apply_tiling(small.looped)
-    names = [f"{small.max.name}_{s}" for s in ("prev", "upd0", "upd1")]
+    names = [f"{small.max.name}_{s}" for s in ("prev", "new", "upd0", "upd1")] + [
+        f"{acc.name}_{s}" for acc in (small.rowsum, small.value)
+        for s in ("prev", "scaled", "new")]
     for name in names:
         assert _find(first, name)[2] is not _find(second, name)[2]
-    assert _code(first) == _code(second)
+    assert _code(stream.fuse_loop_state(first)) == _code(stream.fuse_loop_state(second))
     assert not [n for n in small.ir.nodes if n.name in names]
-    assert small.max.streaming is not None and "streamed" not in vars(small.max)
+    assert "repair" not in vars(small.max) and "site" not in vars(small.max)
+    assert small.looped.repairs == {small.max.name: repair}
+    assert repair == X.hand_repair(small.ir, *X.conflicts_of(small.ir))
 
 
 # ------------------------------------------------------------------------------ lowering
@@ -654,12 +741,12 @@ def test_returned_max_kernel_lowers_without_a_gpu(returned):
 # ------------------------------------------------------------------------------ refusals
 #
 # Each doctor edits the unassembled tiled graph of the looped tiling of ``small`` (or the
-# record on its max) into the state one refusal is for; ``assemble`` must refuse it with
+# repair on its max) into the state one refusal is for; ``assemble`` must refuse it with
 # its text and edit nothing.
 
 
-def _record(t, **changes):
-    t.max.streaming = dataclasses.replace(t.max.streaming, **changes)
+def _repair(t, **changes):
+    t.max.repair = dataclasses.replace(t.max.repair, **changes)
 
 
 def _axis_outside_the_tile(t):  # L1: the scores' tile carries the queries only
@@ -689,11 +776,13 @@ def _single_row(t):  # L6
 
 
 def _reduction_not_in_the_loop(t):  # L7
-    _record(t, rules=t.max.streaming.rules + (("nope", X.FACTOR),))
+    _repair(t, loops=t.max.repair.loops + ("nope",),
+            updates=t.max.repair.updates + (("nope", rescaled(X.FACTOR)),))
 
 
 def _accumulator_without_a_rule(t):  # L8
-    _record(t, rules=tuple(r for r in t.max.streaming.rules if r[0] != t.value.name))
+    _repair(t, loops=tuple(name for name in t.max.repair.loops if name != t.value.name),
+            updates=tuple(u for u in t.max.repair.updates if u[0] != t.value.name))
 
 
 def _accumulator_starts_elsewhere(t):  # L9
@@ -718,7 +807,15 @@ def _read_outside(t):  # L13
 
 
 def _no_tile_op(t):  # L14
-    _record(t, rules=tuple((a, ("max", "m", "m'")) for a, _ in t.max.streaming.rules))
+    _repair(t, updates=tuple(
+        (state, update if state == t.max.name else rescaled(("max", "m", "m'")))
+        for state, update in t.max.repair.updates))
+
+
+def _update_not_kept_in_place(t):  # L15: the tile is scaled, not the old value
+    _repair(t, updates=tuple(
+        (state, ("add", "a", ("mul", "r", X.FACTOR)) if state == t.rowsum.name else update)
+        for state, update in t.max.repair.updates))
 
 
 REFUSALS = [
@@ -747,6 +844,10 @@ REFUSALS = [
     (_read_outside,
      r"exp_\d+, computed from it per iteration, is read by \['div_\d+'\] outside GraphNode_\w+"),
     (_no_tile_op, r"the repair uses 'max', which has no tile op"),
+    (_update_not_kept_in_place,
+     r"the update of reduction_\w+, \(a \+ \(r \* exp\(\(m - m'\)\)\)\), is not its own op on "
+     r"its old value and its tile, with or without one multiplication first; the loop "
+     r"cannot keep it in place"),
 ]
 
 
@@ -763,14 +864,15 @@ def _doctored(a, cand, doctor, monkeypatch):
 
 def _assert_refused(t, flat_graph, text, name):
     before = _names(t.tiled)
-    with pytest.raises(stream.StreamingRefused) as raised:
+    with pytest.raises(stream.RepairRefused) as raised:
         stream.assemble(t.tiled, flat_graph)
     assert re.fullmatch(rf"{name}: {text}", str(raised.value)), str(raised.value)
     assert isinstance(raised.value, ScheduleRejected)
-    # nothing was edited: same nodes, still locked, the record still there
+    # nothing was edited: same nodes, still locked, the repair still there
     assert _names(t.tiled) == before and t.tiled.locked
     tier = _find(t.tiled, name)[0]
-    assert not tier.lag_nodes and _find(t.tiled, name)[2].streaming is not None
+    assert not tier.feedback and not tier.lag_nodes
+    assert _find(t.tiled, name)[2].repair is not None
 
 
 @pytest.mark.parametrize(("doctor", "text"), REFUSALS,
@@ -782,8 +884,9 @@ def test_looped_tiling_refused(small, doctor, text, monkeypatch):
 
 
 def test_every_refusal_text_is_pinned():
-    """L1-L14 of the design, each exactly once above."""
-    assert len(REFUSALS) == 14 and len({d for d, _ in REFUSALS}) == 14
+    """L1-L14 of the design and the update a loop cannot keep in place (L15), each exactly
+    once above."""
+    assert len(REFUSALS) == 15 and len({d for d, _ in REFUSALS}) == 15
 
 
 def test_a_doctored_tiling_is_assembled_once_put_right(small, monkeypatch):
@@ -794,23 +897,88 @@ def test_a_doctored_tiling_is_assembled_once_put_right(small, monkeypatch):
 
 
 def test_one_accumulator_repaired_for_two_maxes_is_refused():
-    """``sum(pa * pb)`` sits under the maxes of two softmaxes. With a record on both, the
+    """``sum(pa * pb)`` sits under the maxes of two softmaxes. With a repair for both, the
     assembly still keeps one factor per accumulator: the sum would be repaired for one of
     them only (``Graph.accum_scale`` holds one factor), so the tiling is refused."""
-    ir = X.streamed_ir(X.two_softmaxes, dict(R=256, C=4096), None, None)
-    first, second = X.obstacles_of(ir)
+    ir = X.repaired_ir(X.two_softmaxes, dict(R=256, C=4096), None, None)
+    first, second = X.conflicts_of(ir)
     (shared,) = set(first.loops) & set(second.loops)
     texts, built = Counter(), Counter()
-    for cand in search_tiling(ir, topk=1000):
+    for cand in _proposed(ir):
         try:
             tiled = apply_tiling(cand)
-        except stream.StreamingRefused as e:
-            texts[stream._reason_key(e)] += 1
+        except stream.RepairRefused as e:
+            texts[stream.reason_key(e)] += 1
             continue
         built["looped" if stream.sites(tiled) else "one tile"] += 1
     wanted = {f"{x}: accumulator {shared} is already repaired; one repair per accumulator"
               for x in (first.full, second.full)}
     assert set(texts) & wanted and built == {"one tile": 2}, (texts, built)
+
+
+# ------------------------------------------------------------- out-of-step step maps, C1/C2
+#
+# The policy resolves a conflict to steps that agree: the max steps with the loop that
+# carries it (``DefaultPolicy._resolve``). A step map made by hand is held to that by
+# ``apply_tiling`` (``tiling._refuse_carried_out_of_step``), before anything is built.
+
+
+def _restepped(cand, **steps):
+    """``cand`` with the reduction steps of the named nodes replaced, its conflict and its
+    repair kept: a step map the policy does not emit, built by hand."""
+    stepped = copy.copy(cand)
+    stepped.rstep_map = {node: {axis: steps.get(node.name, step) for axis, step in own.items()}
+                         for node, own in cand.rstep_map.items()}
+    return stepped
+
+
+def _carried_by(m, loop, step, own):
+    return (f"{m} is carried by the loop of {loop}, which steps {step}, but is itself stepped "
+            f"{own}: one loop counter advances both")
+
+
+def _needed_whole(m, reader, own):
+    return (f"{m} is stepped {own} but {reader}, which reads its finished value, is not: the "
+            "value would be needed whole and per iteration at once")
+
+
+# label -> (steps of (max, row sum, value matmul), what apply_tiling says (None: it builds))
+OUT_OF_STEP = {
+    "in step": ((32, 32, 32), lambda a: None),
+    "the max whole, the sums stepped": (
+        (256, 32, 32), lambda a: _carried_by(a.max.name, a.value.name, 32, 256)),
+    "the max stepped 64, the sums 32": (
+        (64, 32, 32), lambda a: _carried_by(a.max.name, a.value.name, 32, 64)),
+    "only the row sum stepped": (
+        (256, 32, 256), lambda a: _carried_by(a.max.name, a.rowsum.name, 32, 256)),
+    "only the value matmul stepped": (
+        (256, 256, 32), lambda a: _carried_by(a.max.name, a.value.name, 32, 256)),
+    "the max and the row sum stepped, the value matmul whole": (
+        (32, 32, 256), lambda a: _needed_whole(a.max.name, a.value.name, 32)),
+    # (the conflict says the max is carried, whatever the map steps; a map that stepped
+    # no loop under the max used not to carry it, and got the tiler's refusal of a loop
+    # of the max alone)
+    "the max stepped alone": (
+        (32, 256, 256), lambda a: _needed_whole(a.max.name, a.value.name, 32)),
+}
+
+
+@pytest.mark.parametrize("label", list(OUT_OF_STEP))
+def test_out_of_step_maps(small, label):
+    """The hand-built step maps of the design (C1 four times, C2 twice) and the map that is
+    in step, on the looped tiling of the flash graph with its conflict and its repair: the
+    exact refusal of ``apply_tiling``, and nothing written on the flat graph."""
+    (m, l, o), wanted = OUT_OF_STEP[label]
+    cand = _restepped(small.looped, **{small.max.name: m, small.rowsum.name: l,
+                                      small.value.name: o})
+    assert cand.conflicts and cand.repairs
+    if wanted(small) is None:
+        assert [s.full for s in stream.sites(apply_tiling(cand))] == [small.max.name]
+    else:
+        with pytest.raises(ScheduleRejected) as refusal:
+            apply_tiling(cand)
+        assert str(refusal.value) == wanted(small), label
+    assert "repair" not in vars(small.max) and "site" not in vars(small.max)
 
 
 def test_a_taken_node_name_is_a_bug_not_a_refusal(small, monkeypatch):
@@ -821,11 +989,15 @@ def test_a_taken_node_name_is_a_bug_not_a_refusal(small, monkeypatch):
 
 
 def test_every_codegen_caller_gets_the_assembly(prefill):
-    """The assembly is the tail of ``apply_tiling``, so a caller that runs the tiler and the
-    codegen passes itself -- the snapshot mirror does -- emits the same kernel as the
-    default build, not a max of one slice."""
+    """The assembly is the tail of ``apply_tiling`` and the fold of its state the next step
+    of ``schedule_kernel``, so a caller that schedules and runs the codegen passes itself
+    -- the snapshot mirror does -- emits the same kernel as the default build, not a max
+    of one slice. One that stops at ``apply_tiling`` emits nothing: the code generator
+    refuses a loop whose state is still written out."""
     from tests.pipeline._pipeline import _build_code
 
     code = _build_code(prefill.cand, False)
     assert code == build_candidate_code(prefill.cand)
     assert f"ukernel_rescale_1dims_rr(t_{prefill.max.name}_upd1" in code
+    with pytest.raises(AssertionError, match="of this loop is still explicit"):
+        _code(apply_tiling(prefill.cand))

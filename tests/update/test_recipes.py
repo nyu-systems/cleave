@@ -2,8 +2,8 @@
 
 For every program of the design's list the recipe re-instantiates the flat graph with a
 signature equal to the program's (without dtypes in float32, with them in the program's
-dtype) and the obstacle derives a rule; a graph that cannot be built again says why (no test).
-CPU only; ``test_search_*`` run the superoptimizer first.
+dtype) and the conflict gets its updates; a graph that cannot be built again says why (no
+test). CPU only; ``test_search_*`` run the superoptimizer first.
 """
 
 import functools
@@ -13,7 +13,7 @@ import pytest
 pytest.importorskip("torch")
 
 import cleave.lang as cl
-from cleave.ir.update_rule import loop_key, signature
+from cleave.ir.update_rule import conflict_key, rescaled, signature
 from cleave.lower.state_split import combine_graph, lower_partial, op_indices
 from cleave.pipeline.update import engine, texts
 from cleave.pipeline.update.instantiate import Recipe
@@ -25,6 +25,7 @@ from ._programs import (
     attention,
     column_average,
     column_average_2d,
+    conflicts,
     derivation,
     flash_attention,
     flash_rows,
@@ -37,7 +38,7 @@ from ._programs import (
     softmax_rows,
     sum_normalized,
     sum_shifted,
-    the_obstacle,
+    the_conflict,
     traced_attention,
     two_softmaxes,
 )
@@ -53,14 +54,23 @@ def items(**shapes):
     return tuple(shapes.items())
 
 
-def derived(ir, ob, recipe):
-    return engine.run(ir, ob, recipe, key=loop_key(ir, ob.full, ob.loops))
+def derived(ir, conflict, recipe):
+    return engine.run(ir, conflict, recipe, key=conflict_key(ir, conflict.full, conflict.loops))
+
+
+def updates_of(ir, conflict, factor=FACTOR) -> tuple:
+    """The updates of a repaired loop: the full-extent value by its own op on its old value
+    and its tile, every state under it rescaled by ``factor`` before it adds its tile."""
+    own = type(next(n for n in ir.nodes if n.name == conflict.full)).combine
+    return ((conflict.full, (own, "a", "r")),) + tuple(
+        (acc, rescaled(factor)) for acc in conflict.loops)
 
 
 def assert_derives(d, ir):
-    """A record with the canonical factor, from instances equal to the program's graph."""
+    """A repair with the canonical factor, from instances equal to the program's graph."""
     assert not d.refused, d.refused
-    assert d.rules == tuple((acc, FACTOR) for acc in d.loops)
+    assert d.updates == updates_of(ir, d) and d.updates[0] == (d.full, ("max", "a", "r"))
+    assert d.record().factors() == {acc: FACTOR for acc in d.loops}
     assert signature(d.flat.graph(N), dtypes=False) == signature(ir, dtypes=False)
     assert signature(d.flat.graph(d.flat.tile), dtypes=False) == signature(ir, dtypes=False)
     assert signature(d.kernel.graph(32), dtypes=True) == signature(ir, dtypes=True)
@@ -117,21 +127,21 @@ def test_search_the_split_partial_and_combine_of_mha_derive_their_own_rules():
     carry 16 runs of them), the combine loops the split axis; each is built again by its
     recipe and gets its own record."""
     graph, ir = solo(attention, items(H=32, SQ=64, SKV=4096, D=64), 11)
-    ob = the_obstacle(ir)
-    full, accs = ob.full, tuple(ob.loops)
+    conflict = the_conflict(ir)
+    full, accs = conflict.full, tuple(conflict.loops)
     rules = tuple((acc, FACTOR) for acc in accs)
     partial = lower_partial(graph, *op_indices(ir, full, accs), 16)
-    d = derived(partial, the_obstacle(partial), Recipe.partial(graph, full, accs, solo=ir,
+    d = derived(partial, the_conflict(partial), Recipe.partial(graph, full, accs, solo=ir,
                                                                split_factor=16))
     assert_derives(d, partial)
     assert [groups for _, groups in d.flat.looped_layout() if groups > 1] == [
         d.flat.sizes[next(s for s, v in d.flat.recipe.symbols.items() if v == 16)]] * 2
 
     combine = combine_graph(ir, full, rules, 16, split_pos=1, out_dtype=graph.dtype)
-    ob = the_obstacle(combine)
-    assert ob.full == "state_max" and set(ob.loops) == {f"{a}_combined" for a in accs}
-    d = derived(combine, ob, Recipe.combine(graph, full, rules, 1, graph.dtype, solo=ir,
-                                            split_factor=16))
+    merged = the_conflict(combine)
+    assert merged.full == "state_max" and set(merged.loops) == {f"{a}_combined" for a in accs}
+    d = derived(combine, merged, Recipe.combine(graph, full, rules, 1, graph.dtype, solo=ir,
+                                                split_factor=16))
     assert_derives(d, combine)
     # the combine's inputs are the states of the splits: each carries the split axis
     assert sorted(ax for ax, _ in d.flat.looped_layout()) == [1, 1, 1]
@@ -199,7 +209,11 @@ def test_the_structure_of_a_program_takes_other_extents():
 # ----------------------------------------------------------------------- what refuses
 
 
-def literal_rows(x: cl.Tensor["R", 32], v: cl.Tensor[32, "D"]):
+# (The looped dims below were 32 and 64: a row that one tile holds is never walked, so no
+# tiling shows a conflict to ask the engine about.)
+
+
+def literal_rows(x: cl.Tensor["R", 256], v: cl.Tensor[256, "D"]):
     e = cl.exp(x - _max(x))
     return (e @ v) / cl.sum(e, -1, keepdim=True)
 
@@ -211,9 +225,9 @@ def square_rows(x: cl.Tensor["S", "S"], v: cl.Tensor["S", "D"]):
 
 def refusal(graph, ir=None, recipe=None):
     ir = lowered(graph) if ir is None else ir
-    ob = the_obstacle(ir)
-    d = derived(ir, ob, recipe or Recipe.of(graph))
-    return ob, d
+    conflict = the_conflict(ir)
+    d = derived(ir, conflict, recipe or Recipe.of(graph))
+    return conflict, d
 
 
 def test_no_test_where_a_literal_looped_dim_has_no_symbol():
@@ -225,7 +239,7 @@ def test_no_test_where_a_literal_looped_dim_has_no_symbol():
 
 
 def test_no_test_where_the_graph_does_not_lower_at_the_test_sizes():
-    graph = identity(flash_rows, dict(R=16, C=64, D=8))
+    graph = identity(flash_rows, dict(R=16, C=256, D=8))
     honest = Recipe.of(graph)
 
     def build(sizes, dtype):
@@ -245,8 +259,8 @@ def test_no_test_where_the_graph_is_another_graph_at_the_test_sizes():
     """The guard compares the instance with the program's own graph, node for node."""
     from ._programs import scaled_rows
 
-    graph = identity(flash_rows, dict(R=16, C=64, D=8))
-    other = Recipe.of(identity(scaled_rows, dict(R=16, C=64, D=8)))
+    graph = identity(flash_rows, dict(R=16, C=256, D=8))
+    other = Recipe.of(identity(scaled_rows, dict(R=16, C=256, D=8)))
     recipe = Recipe("identity", dict(other.symbols), dict(other.sizes), other.dtype,
                     other.build, Recipe.of(graph).find_looped)
     ob, d = refusal(graph, recipe=recipe)
@@ -256,7 +270,7 @@ def test_no_test_where_the_graph_is_another_graph_at_the_test_sizes():
 
 
 def test_no_test_where_an_input_carries_the_looped_dim_twice():
-    ir = lowered(graph := identity(square_rows, dict(S=64, D=8)))
+    ir = lowered(graph := identity(square_rows, dict(S=256, D=8)))
     ob, d = refusal(graph, ir)
     (x,) = [n for n in ir.nodes if n.is_placeholder() and len(set(n.get_shape(0))) == 1]
     assert d.refused == texts.NO_TEST.format(
@@ -301,27 +315,30 @@ def sum_next_to_exp(x: cl.Tensor["R", "C"]):
 
 
 _ATT = dict(H=4, SQ=8, SKV=64, D=16)
-_ROWS = dict(R=16, C=64, D=8)
-CENSUS = [  # program, shapes, what lowering says for each conflict
+# (256 columns in the programs of rows: one tile holds a shorter row, no tiling walks it,
+# and there is no conflict to ask the engine about)
+_ROWS = dict(R=16, C=256, D=8)
+_ROW = dict(R=16, C=256)
+CENSUS = [  # program, shapes, what the engine says for each conflict
     (flash_attention, _ATT, ["record"]),
     (traced_attention, _ATT, ["no rule", "no rule"]),  # the max, then the row sum under it
     (unscaled_attention, _ATT, ["no rule", "no rule"]),
-    # a softmax that is returned: its row sum is served; the tilings that loop it are not
-    # built (the exp is read outside the loop: schedule.streaming), the whole-row ones are
-    (softmax_rows, dict(R=16, C=64), ["record"]),
+    # a softmax that is returned: its row sum gets its update; the tilings that loop it are
+    # not built (the exp is read outside the loop: schedule.repair), the whole-row ones are
+    (softmax_rows, _ROW, ["record"]),
     (flash_rows, _ROWS, ["record"]),
     (traced_rows, _ROWS, ["no rule", "no rule"]),
     (column_average, dict(H=4, K=64, N=8), ["record"]),
     (column_average_2d, dict(K=64, N=8), ["record"]),
-    (two_softmaxes, dict(R=16, C=64), ["no rule", "no rule"]),
+    (two_softmaxes, _ROW, ["no rule", "no rule"]),
     (max_normalized, _ROWS, ["no rule"]),
     (column_weighted, dict(M=8, K=64, N=16), ["no rule"]),
-    (sum_next_to_exp, dict(R=16, C=64), ["no rule", "no rule"]),
+    (sum_next_to_exp, _ROW, ["no rule", "no rule"]),
     # 1 / exp(max - x) = exp(x - max): the exp has no residue mod Q, so the program divides by
     # zero there and is compared mod P alone; it has the rule of flash_rows
     (left_constant, _ROWS, ["record"]),
     (self_attention, dict(H=4, S=256, D=16), ["no test"]),
-    # conflicts whose ancestor is a sum, by the same search
+    # conflicts whose bigger tile is a sum's, by the same search
     (sum_shifted, _ROWS, ["record"]),
     (sum_normalized, _ROWS, ["record"]),
 ]
@@ -330,25 +347,20 @@ WHY = {"no test": " has no test on prefixes of the dim it reduces: ",
 
 
 @pytest.mark.parametrize("fn, shapes, want", CENSUS, ids=[c[0].__name__ for c in CENSUS])
-def test_every_softmax_program_is_served_or_says_why(fn, shapes, want, tmp_path, monkeypatch):
-    """Lowering: per conflict, whatever its ancestor, a record where the engine finds a
-    rule, the engine's reason otherwise."""
-    import cleave
-    from cleave.frontend import trace
-    from cleave.pipeline import plans
-    from cleave.pipeline import update as update_package
-    from cleave.pipeline.superopt import GraphSet
-
-    monkeypatch.setattr(update_package, "_DERIVED", {})
-    with cleave.Session(cache_root=tmp_path):
-        (graph,) = list(GraphSet.identity(trace(fn, shapes, cl.f16)))
-        (ir,) = plans.lower(graph)
-    records = [n.streaming for n in ir.nodes if getattr(n, "streaming", None) is not None]
-    refusals = ir.streaming_refusals
-    assert len(records) == want.count("record") and len(refusals) == len(want) - len(records)
+def test_every_softmax_program_is_served_or_says_why(fn, shapes, want):
+    """The engine: per conflict of the tiling the search starts from, whatever holds the dim
+    whole, the updates of the loop where it finds them, its reason otherwise."""
+    graph = identity(fn, shapes)
+    ir = lowered(graph)
+    found = conflicts(ir)
+    assert len(found) == len(want)  # every conflict asks the engine
     factor = ("div", "m", "m'") if fn is sum_normalized else FACTOR
-    for record in records:
-        assert record.rules == tuple((a, factor) for a in record.loops)
-    for kind, why in zip([w for w in want if w != "record"], refusals):
-        assert WHY[kind] in why, why
-    assert len(getattr(ir, "derivations", [])) == len(want)  # every conflict asks the engine
+    for conflict, kind in zip(found, want):
+        d = derived(ir, conflict, Recipe.of(graph))
+        if kind == "record":
+            assert not d.refused, d.refused
+            assert d.updates == updates_of(ir, conflict, factor)
+            assert d.record().factors() == {a: factor for a in conflict.loops}
+        else:
+            assert WHY[kind] in d.refused, d.refused
+            assert not d.updates and not d.bug

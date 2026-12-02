@@ -76,7 +76,7 @@ NOT_PADDED = "the last tile of a reduction is not padded"
 
 def flash_fixed_shift(q: cl.Tensor["H", "SQ", "D"], k: cl.Tensor["H", "SKV", "D"],
                       v: cl.Tensor["H", "SKV", "D"]):
-    """The flash form with a constant shift written by hand: no max, no record."""
+    """The flash form with a constant shift written by hand: no max."""
     e = cl.exp((q @ k.mT) / q.shape[-1] ** 0.5 + -6.25)
     return (e @ v) / cl.sum(e, -1, keepdim=True)
 
@@ -86,8 +86,7 @@ def _shapes(skv):
 
 
 def _lowered(fn, shapes, dtype=cl.f16):
-    """The identity (un-searched) graph of ``fn``, lowered as the pipeline lowers it (the
-    update rule of a softmax's max derived)."""
+    """The identity (un-searched) graph of ``fn``, lowered as the pipeline lowers it."""
     (graph,) = list(GraphSet.identity(trace(fn, shapes, dtype)))
     (ir,) = lower(graph)
     return ir
@@ -402,7 +401,10 @@ def test_attention_over_96_queries_is_refused_with_the_partition_reason():
     from cleave.schedule.policy.default import GEMM_TILE_CONFLICT
 
     shapes = dict(H=12, SQ=96, SKV=256, D=64)
-    assert list(search_tiling(_lowered(X.flash_attention, shapes), topk=16)) == []
+    # asked with a repair that keeps everything: without one, the tilings that walk the
+    # row under the max would be left out whatever the policy proposed
+    ir = _lowered(X.flash_attention, shapes)
+    assert list(search_tiling(ir, topk=16, repair=lambda cand: True)) == []
     plans = P.schedule(GraphSet.identity(trace(X.flash_attention, shapes, cl.f16)),
                        P.ScheduleConfig(topk=16))
     assert not plans and plans.refused
