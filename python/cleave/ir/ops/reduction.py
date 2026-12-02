@@ -267,6 +267,7 @@ class ReduceSum(ComputeOpNode):
         name: str = "reduction",
         dtype: str = "float32",
         out_dtype: str = "float32",
+        extra_batch_flags=None,
     ):
         assert len(dims) >= 1
         self.name = name
@@ -282,6 +283,14 @@ class ReduceSum(ComputeOpNode):
         input_batch_flags = [False] * len(dims)
         for i in range(max(0, len(dims) - 2)):
             input_batch_flags[i] = True
+        # Batch dims the producer already declared (e.g. a [B, LQ] max of a batched matmul):
+        # without them the rank-2 default marks B non-batch, the scheduler tiles it above 1,
+        # and the upstream matmul gets a batched (3-D) operand.
+        if extra_batch_flags is not None and len(extra_batch_flags) == len(dims):
+            input_batch_flags = [
+                d or (bool(p) and i != self.axis)
+                for i, (d, p) in enumerate(zip(input_batch_flags, extra_batch_flags))
+            ]
         output_batch_flags = [
             is_batch for i, is_batch in enumerate(input_batch_flags) if i != self.axis
         ]
@@ -402,8 +411,9 @@ class ReduceMax(ReduceSum):
     carry_init = NEG_FLT_MAX
 
     def __init__(self, dims, axis=-1, name=kind, dtype="float32", out_dtype="float32",
-                 accum_init=None):
-        super().__init__(dims, axis=axis, name=name, dtype=dtype, out_dtype=out_dtype)
+                 accum_init=None, extra_batch_flags=None):
+        super().__init__(dims, axis=axis, name=name, dtype=dtype, out_dtype=out_dtype,
+                         extra_batch_flags=extra_batch_flags)
         # Per instance, so the class default (the identity of max) is untouched. Not a
         # macro attribute: the fill is emitted where the accumulator is allocated.
         if accum_init is not None:
