@@ -1271,6 +1271,10 @@ def schedule_kernel(cand) -> Graph:
     tilings only to read them and emits its own kernels for them.
     """
     tiled = apply_tiling(cand)
+    if getattr(cand, "conflicts", None):
+        from .repair import fuse_loop_state
+
+        fuse_loop_state(tiled)
     refuse_unit_extents(tiled)
     refuse_parts_of_computed_tiles(tiled)
     return tiled

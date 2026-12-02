@@ -10,11 +10,13 @@ becomes the next (``cleave.pipeline.update``): the candidate carries a ``Repair`
 (``cleave.ir.update_rule``) per conflict, and ``apply_tiling`` writes it on the conflict's
 reduction of the graph it schedules.
 
-:func:`assemble`, called at the tail of ``apply_tiling`` on the loop it always built, makes
-that reduction state of the loop (starting at its class's ``carry_init``) and gives each
-reduction under it its update through the loop-carried mechanism (``GraphNode.carry``,
-``Graph.lag_nodes``, ``Graph.accum_scale``). Nothing is scheduled again. A tiling the loop
-cannot carry it in is dropped (``RepairRefused``).
+:func:`assemble`, called at the tail of ``apply_tiling`` on the loop it always built, writes
+the state of that loop out (``Graph.feedback``): the reduction and each reduction under it
+get ``X_prev`` (starting at the class's ``carry_init`` or zero), the nodes of the update
+the second pass found, and ``X_new``. Nothing is scheduled again. A tiling the loop cannot
+carry the value in is dropped (``RepairRefused``). :func:`fuse_loop_state`, called by
+``schedule_kernel`` before code generation, folds each state into the buffer of its own
+reduction (``GraphNode.carry``, ``Graph.lag_nodes``, ``Graph.accum_scale``).
 
 A tiling without a conflict has no repair, and nothing here runs for it.
 """
@@ -25,13 +27,14 @@ import re
 from dataclasses import dataclass
 
 from ..core.errors import ScheduleRejected
-from ..ir.graph import AccumEdge, ComputeOpNode, Graph, Iterator
+from ..ir.graph import AccumEdge, ComputeOpNode, Graph, Iterator, StatePrev
 from ..ir.graph_utils import edit_graph, graph_tiers, tmap_by_name
-from ..ir.ops import Copy, Exp, Matmul, wire_input
+from ..ir.ops import Add, Copy, Exp, Matmul, Max, Mul, wire_input
 from ..ir.rolling import STAT_DTYPE, build_expression, check_expression
-from ..ir.update_rule import conflict_key
+from ..ir.update_rule import accumulates, conflict_key, show
 
-__all__ = ["FOREIGN_REPAIR", "RepairRefused", "Site", "assemble", "carry_early", "sites"]
+__all__ = ["FOREIGN_REPAIR", "RepairRefused", "Site", "assemble", "carry_early",
+           "fuse_loop_state", "sites"]
 
 # A repair is used only on the graph it was found for (``update_rule.conflict_key``).
 FOREIGN_REPAIR = "its repair was found for another graph"
@@ -292,8 +295,8 @@ def carry_early(main, rstep_map) -> None:
     that loop, while ``apply_tiling`` is still building (before the main node list is
     walked from the outputs): a value that is also read OUTSIDE the loop -- the max a split
     partial returns next to its sums -- has to leave the loop as an accumulator, like any
-    other value that does. Appended after the loop's own accumulators; ``assemble`` adds
-    the lag copy and the repairs at the tail."""
+    other value that does. Appended after the loop's own accumulators; ``assemble`` writes
+    the state out at the tail."""
     for tier, owner in graph_tiers(main):
         if owner is None:
             continue
@@ -305,41 +308,206 @@ def carry_early(main, rstep_map) -> None:
                 owner.carry(node)
 
 
-def _carry(tier, owner, full, record, site, taken):
-    """Make ``full`` carried state of its loop and repair what was accumulated under it.
-    Only called inside ``edit_graph``."""
+# ------------------------------------------------------------------ the state, written out
+#
+# A repaired loop has its state as tensors of its inner graph (``Graph.feedback``): per
+# state ``X_prev`` (a ``StatePrev``: what it was when the iteration began, its start value
+# before the first), the nodes of its update, and ``X_new``, which the loop hands to the
+# next iteration and, after the last, to whoever reads the state:
+#
+#     m_new   = Max(m_prev, RowMax(S_t))
+#     alpha   = Exp(Sub(m_prev, m_new))
+#     l_new   = Add(Mul(l_prev, alpha), RowSum(P_t))
+#     acc_new = Add(Mul(acc_prev, alpha), Matmul(P_t, V_t))
+#
+# with ``S_t - m_new`` reading the new max. The per-tile reductions are the flat graph's own
+# nodes; everything else is the update the second pass found, as it found it.
+
+_FOLD = {"add": Add, "max": Max}  # the node of a state's own op on (X_prev, its tile)
+
+
+def _swap_accumulator(tier, owner, old, new) -> None:
+    """``new`` takes the place of ``old`` among the loop's accumulators: its position, and
+    the edges that hand it to the readers outside the loop."""
+    index = next(i for i, n in enumerate(tier.accum_nodes) if n is old)
+    tier.accum_nodes[index] = new
+    for edge in owner.outputs:
+        if isinstance(edge, AccumEdge) and edge.accum_node is old:
+            edge.accum_node = new
+
+
+def _write_state(tier, owner, full, record, site, taken):
+    """Make the state of the loop over ``full``'s dim explicit: ``full`` and every
+    accumulator of ``site`` get their ``X_prev`` and ``X_new`` and the nodes of their update
+    (``record``) in between. Only called inside ``edit_graph``."""
+    tmaps = tmap_by_name(tier)
     rows = tuple(int(s) for s in full.get_shape())
     nb = full.n_batch_dims
-    it = tmap_by_name(tier)[full.name]
     exp = _exp_class(full, tier)
-    lag = Copy(rows, name=f"{full.name}_prev", dtype=STAT_DTYPE, out_dtype=STAT_DTYPE,
-               n_batch_dims=nb)
-    wire_input(full, lag, 0)
+    accs = [acc for acc in tier.accum_nodes if acc.name in site.repaired]
+    factors = record.factors()
+    if exp is not None and _weighted_slices(
+            tier, exp, [a for a in accs if factors.get(a.name) is not None]):
+        tier.loop_kind = "serial"
+    new_nodes = []
+
+    def place(node, like):
+        it = tmaps[like.name]
+        tier.tmap[node] = Iterator(it.offset, it.shape, it.tile_size, it.axes)
+        new_nodes.append(node)
+
+    def fold(state, prev, name, dims, dtype, batch):
+        """``X_new = op(prev, state's tile)`` for an update that only folds the tile in."""
+        op = getattr(type(state), "combine", None)
+        update = record.update(state.name)
+        if op not in _FOLD or not accumulates(update, op):
+            raise _refused(full, f"the update of {state.name}, {show(update)}, is not its "
+                                 "own op on its old value and its tile; the loop has no "
+                                 "other way to fold a tile into it")
+        node = _FOLD[op](dims, name=name, dtype=dtype, out_dtype=dtype, n_batch_dims=batch)
+        wire_input(prev, node, 0)
+        return node
+
+    # ---- the full-extent value: read inside the loop as its new value
+    readers = [e for e in list(full.outputs) if _is(e.dst_node, tier.nodes)]
+    prev = StatePrev(f"{full.name}_prev", rows, STAT_DTYPE, init=type(full).carry_init)
+    new = fold(full, prev, f"{full.name}_new", rows, STAT_DTYPE, nb)
+    wire_input(full, new, 1)
+    for edge in readers:
+        wire_input(new, edge.dst_node, edge.dst_id)
+    place(prev, full)
+    place(new, full)
     made = {}
-    factors = {
-        name: build_expression(expr, {"m": lag, "m'": full}, made, stem=full.name, rows=rows,
+    built = {
+        name: build_expression(expr, {"m": prev, "m'": new}, made, stem=full.name, rows=rows,
                                n_batch_dims=nb, exp_cls=Exp if exp is None else type(exp))
-        for name, expr in record.factors().items() if expr is not None
+        for name, expr in factors.items() if expr is not None
     }
-    new_nodes = [lag] + list(made.values())
+    for node in made.values():
+        place(node, full)
+    tier.feedback[new] = prev
+    _swap_accumulator(tier, owner, full, new)
+
+    # ---- every state under it
+    for acc in accs:
+        dims = tuple(int(s) for s in acc.get_shape())
+        dtype = str(acc.get_dtype(0))
+        batch = getattr(acc, "n_batch_dims", nb)
+        a_prev = StatePrev(f"{acc.name}_prev", dims, dtype)
+        place(a_prev, acc)
+        if acc.name in built:
+            scaled = Mul(dims, broadcast=-1 if dims == rows else 0, name=f"{acc.name}_scaled",
+                         dtype=dtype, out_dtype=dtype, n_batch_dims=batch)
+            wire_input(a_prev, scaled, 0)
+            wire_input(built[acc.name], scaled, 1)
+            place(scaled, acc)
+            a_new = Add(dims, name=f"{acc.name}_new", dtype=dtype, out_dtype=dtype,
+                        n_batch_dims=batch)
+            wire_input(scaled, a_new, 0)
+        else:
+            a_new = fold(acc, a_prev, f"{acc.name}_new", dims, dtype, batch)
+        wire_input(acc, a_new, 1)
+        place(a_new, acc)
+        tier.feedback[a_new] = a_prev
+        _swap_accumulator(tier, owner, acc, a_new)
+
     clash = sorted({n.name for n in new_nodes} & taken)
     assert not clash, f"{full.name}: node name(s) {clash} are already taken in this graph"
     taken.update(n.name for n in new_nodes)
-    for n in new_nodes:
-        tier.tmap[n] = Iterator(it.offset, it.shape, it.tile_size, it.axes)
     tier.nodes.extend(new_nodes)
-    # Where the carried value starts (this instance only; the class default stays the
-    # identity of the reducer).
-    full.accum_init = type(full).carry_init
-    owner.carry(full)  # appended after the loop's own accumulators
-    tier.lag_nodes.append(lag)
-    accs = [acc for acc in tier.accum_nodes if acc.name in site.repaired]
-    for acc in accs:
-        if acc.name in factors:
-            tier.accum_scale[acc] = factors[acc.name]
-    if exp is not None and _weighted_slices(tier, exp, accs):
-        tier.loop_kind = "serial"
     full.repair, full.site = None, site  # repaired on this (tiled) copy
+
+
+# -------------------------------------------------------------- the state, folded in place
+#
+# The code generator keeps a loop's state in the buffers of its accumulators: a reduction's
+# macro folds the tile into its buffer when it does not clear it, a buffer can be multiplied
+# in place before that (``Graph.accum_scale``), and a copy taken before the buffer is
+# updated is what the state was (``Graph.lag_nodes``). Each explicit state is one of two
+# forms of that, read off its nodes:
+#
+#     X_new = op(X_prev, R)               R folds its tile into X by ``op``, its own op
+#     X_new = Add(Mul(X_prev, F), R)      X *= F first, then R adds its tile
+#
+# and ``X_prev`` with another reader (``alpha`` reads ``m_prev``) becomes the lag copy.
+
+
+def _operands(node) -> list:
+    return [e.src_node for e in sorted(node.inputs, key=lambda e: e.dst_id)]
+
+
+def _in_place(tier, new, prev):
+    """``(reduction, factor node or None)`` of the state ``new <- prev``: the reduction
+    whose buffer holds it and what that buffer is multiplied by first. ``RepairRefused``
+    for an update that is neither form."""
+    a, b = _operands(new)
+    op = type(new).kind
+    for x, red in ((a, b), (b, a)):
+        if getattr(type(red), "combine", None) != op or not _is(red, tier.nodes):
+            continue
+        if x is prev:
+            return red, None
+        if op == "add" and isinstance(x, Mul):
+            p, f = _operands(x)
+            if p is prev or f is prev:
+                return red, f if p is prev else p
+    raise RepairRefused(
+        f"{new.name}: its update is not a tile folded into its old value, with or without "
+        "one multiplication first; the loop cannot keep it in place")
+
+
+def _fuse(tier, owner) -> None:
+    """Fold every state of ``tier`` into the buffer of its own reduction. Only called
+    inside ``edit_graph``."""
+    dropped, lags = [], {}
+    for new, prev in list(tier.feedback.items()):
+        red, factor = _in_place(tier, new, prev)
+        for edge in list(new.outputs):  # inside the loop the state is read off its buffer
+            wire_input(red, edge.dst_node, edge.dst_id)
+        _swap_accumulator(tier, owner, new, red)
+        if prev.init is not None:
+            # Where the buffer starts (this instance only; the class default stays the
+            # identity of the reducer).
+            red.accum_init = prev.init
+        dropped.append(new)
+        if factor is not None:
+            dropped.append(next(x for x in _operands(new) if isinstance(x, Mul)))
+            tier.accum_scale[red] = factor
+        readers = [e for e in list(prev.outputs) if not _is(e.dst_node, dropped)]
+        if readers:  # what the state was is read after its buffer is updated: a snapshot
+            lag = Copy(tuple(int(s) for s in prev.get_shape()), name=prev.name,
+                       dtype=str(prev.get_dtype(0)), out_dtype=str(prev.get_dtype(0)),
+                       n_batch_dims=getattr(red, "n_batch_dims", None))
+            wire_input(red, lag, 0)
+            for edge in readers:
+                wire_input(lag, edge.dst_node, edge.dst_id)
+            lags[id(prev)] = lag
+            owner.carry(red)
+            tier.lag_nodes.append(lag)
+        else:
+            dropped.append(prev)
+    tier.feedback.clear()
+    for node in dropped:  # nothing that stays is read by a node that goes
+        for edge in list(node.inputs):
+            if edge in edge.src_node._out_edges:
+                edge.src_node._out_edges.remove(edge)
+    items = [(lags.get(id(n), n), it) for n, it in tier.tmap.items() if not _is(n, dropped)]
+    tier.tmap.clear()
+    tier.tmap.update(items)
+    tier.nodes[:] = [lags.get(id(n), n) for n in tier.nodes if not _is(n, dropped)]
+
+
+def fuse_loop_state(tiled: Graph) -> Graph:
+    """Fold the explicit state of every repaired loop of ``tiled`` into the buffers of its
+    accumulators, in place: the form the code generator takes. ``RepairRefused`` for a
+    state whose update has no such form. A graph without explicit state is left as it is."""
+    tiers = [(tier, owner) for tier, owner in graph_tiers(tiled)
+             if owner is not None and tier.feedback]
+    if tiers:
+        with edit_graph(tiled):
+            for tier, owner in tiers:
+                _fuse(tier, owner)
+    return tiled
 
 
 def _to_repair(graph) -> list:
@@ -364,7 +532,8 @@ def assemble(tiled: Graph, flat_graph=None) -> Graph:
 
     ``flat_graph`` is the graph the tiling is of. A repair is used only where it was found
     for that graph (checked before anything is edited). ``RepairRefused`` if this tiling
-    cannot carry a value; nothing has been edited then.
+    cannot carry a value; nothing has been edited then. The repaired loops have their
+    state explicit (``Graph.feedback``).
     """
     plan, claimed = [], set()
     for tier, owner, full in _to_repair(tiled):
@@ -394,7 +563,7 @@ def assemble(tiled: Graph, flat_graph=None) -> Graph:
     taken = {n.name for tier, _ in graph_tiers(tiled) for n in tier.nodes}
     with edit_graph(tiled):
         for tier, owner, full, site in plan:
-            _carry(tier, owner, full, full.repair, site, taken)
+            _write_state(tier, owner, full, full.repair, site, taken)
     return tiled
 
 

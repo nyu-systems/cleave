@@ -213,6 +213,13 @@ class GraphValidator:
 
     def _validate_rolling_state(self, graph, where, is_main):
         """Unassembled update rules, lag snapshots, rescaled accumulators and carried values."""
+        # A loop whose state is still written out (``Graph.feedback``) was not folded into
+        # the buffers of its accumulators (``schedule.repair.fuse_loop_state``): no
+        # emitter hands ``X_new`` of one iteration to ``X_prev`` of the next.
+        assert not graph.feedback, (
+            f"{where}: the state {sorted(n.name for n in graph.feedback)} of this loop is "
+            "still explicit; `schedule_kernel` folds it in place before code generation."
+        )
         tmap = graph.tmap if isinstance(graph.tmap, dict) else {}
         in_graph = {id(n) for n in graph.nodes}
         accum = {id(n) for n in graph.accum_nodes}

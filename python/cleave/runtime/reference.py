@@ -29,6 +29,7 @@ from ..ir.ops import (
     Log2,
     Lse2,
     Matmul,
+    Max,
     ReduceMax,
     Mul,
     PermuteView,
@@ -313,6 +314,7 @@ REFERENCES = {
     Add: _compute(_eval_binary),
     Sub: _compute(_eval_binary),
     Mul: _compute(_eval_binary),
+    Max: _compute(_eval_binary),
     Div: _compute(_eval_binary),
     # The plain exp: a softmax's stable value comes from the graph (ReduceMax, Sub, Exp).
     Exp: _unary(lambda x: x.exp()),

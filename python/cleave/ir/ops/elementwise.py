@@ -204,6 +204,29 @@ class Mul(BinaryElementwise):
     kind, token, py_op = "mul", "*", operator.mul
 
 
+def _maximum(a, b):
+    """The larger of two te expressions, or of two torch tensors (or a tensor and a number)."""
+    if hasattr(a, "clamp_min"):
+        return a.maximum(b) if hasattr(b, "shape") else a.clamp_min(b)
+    return tvm.te.max(a, b)
+
+
+class Max(BinaryElementwise):
+    """``C = max(A, B)``, element by element: how a carried max becomes its next value,
+    ``m_new = max(m_prev, rowmax(S_t))``. A loop's repair writes that update as a node
+    (``schedule.repair``); where the max is folded into its own buffer the reduction's
+    macro does it without a clear, and this macro is not emitted."""
+
+    kind, token, py_op = "max", ",", _maximum
+
+    def _body_lines(self, idxs: str, a: str, b: str) -> list:
+        c = self.const
+        return [
+            f"C[{idxs}] = T.max({a}, {b})" if c is None else "",
+            f"C[{idxs}] = T.max({a}, {const_literal(c)})" if c is not None else "",
+        ]
+
+
 class Div(BinaryElementwise):
     kind, token, py_op = "div", "/", operator.truediv
 

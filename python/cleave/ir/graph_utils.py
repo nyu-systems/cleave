@@ -141,7 +141,8 @@ def boundary_signature(nodes):
 # Every dict-typed ``Graph`` field is in exactly one of these two lists (a test checks it).
 # Node-keyed dicts have to be rebuilt after a structural edit (see ``rekey_graph``);
 # name-keyed ones need nothing.
-_NODE_KEYED_FIELDS = ("tmap", "tinfo_map", "tlayout_map", "accum_scale", "accumulation")
+_NODE_KEYED_FIELDS = ("tmap", "tinfo_map", "tlayout_map", "accum_scale", "accumulation",
+                      "feedback")
 _NAME_KEYED_FIELDS = ("binding", "smap", "pass_configs", "stored_layouts")
 
 

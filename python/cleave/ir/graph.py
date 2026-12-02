@@ -259,6 +259,17 @@ class Graph:
     # softmax: every accumulator downstream of `exp(s - m)` is rescaled by
     # `alpha = exp(m_prev - m)` when the running max moves. With both fields empty the
     # emitted text is exactly what it is without them.
+    feedback: dict[Node, Node] = field(
+        default_factory=dict
+    )  # state of an iterative graph, written out: ``X_new -> X_prev``. ``X_prev`` (a
+    # ``StatePrev``) is the value the state had when the iteration began, ``X_new`` the
+    # node that computes what it is afterwards, and the loop feeds ``X_new`` of iteration
+    # ``j`` to ``X_prev`` of iteration ``j + 1``. It is a table and not an edge: an edge
+    # would close a cycle. ``X_new`` is the loop's accumulator. A loop whose tiling was
+    # repaired has its state in this form (``schedule.repair.assemble``: ``m_new =
+    # Max(m_prev, RowMax(S_t))``, ``acc_new = Add(Mul(acc_prev, alpha), Matmul(P_t,
+    # V_t))``); ``schedule.repair.fuse_loop_state`` folds each state into its own buffer
+    # (``lag_nodes``, ``accum_scale``) for the code generator, which takes no ``feedback``.
     stored_layouts: dict[str, tuple] = field(
         default_factory=dict
     )  # output name -> (axes, pad): how the kernel stores that output. `axes[p]` is the
@@ -409,6 +420,26 @@ class PlaceHolderNode(Node):
         return all(
             e1.dst_node == e2.dst_node for e1, e2 in zip(self.outputs, other.outputs)
         )
+
+
+class StatePrev(PlaceHolderNode):
+    """``X_prev``: the value a state of a loop had when the iteration began.
+
+    An input of the loop's inner graph that no tensor outside fills: the loop itself does,
+    with what ``X_new`` computed in the iteration before (``Graph.feedback``), and with
+    ``init`` before the first one (None: zero). It has no producer edge; that is what keeps
+    the inner graph acyclic.
+    """
+
+    def __init__(self, name: str, shape, dtype: str, init=None):
+        super().__init__(name)
+        self.init = init
+        self.set_shape(tuple(int(s) for s in shape), 0, overwrite=True)
+        self.set_dtype(tvm.DataType(dtype), 0)
+
+    @staticmethod
+    def full_name(name: str) -> str:
+        return name
 
 
 class PrimFuncNode(Node):
@@ -940,6 +971,8 @@ class GraphNode(Node):
 
         # collect and bind placeholder nodes
         for outer_node in self.graph.nodes:
+            if isinstance(outer_node, StatePrev):
+                continue  # filled by the loop itself (``Graph.feedback``), not from outside
             if isinstance(outer_node, PlaceHolderNode) and outer_node not in skip:
                 # create a inner placeholder node
                 inner_node = PlaceHolderNode()
