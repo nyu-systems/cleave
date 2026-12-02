@@ -1,9 +1,9 @@
-"""A split pair BUILT from the loop state of a streaming obstacle.
+"""A split pair BUILT from the state of a loop that carries a full-extent value.
 
 The superoptimizer combines the partials of a split by summing them, so for a reduction
 that has no sum-combine (a max: ``pipeline.superopt.UNSPLIT_BY_SEARCH``) it returns no
-split graph. The pair is constructed instead, from the solo graph and the loop state the
-scheduler proposes for it (``cleave.ir.update_rule.Obstacle``), whatever the reducer:
+split graph. The pair is constructed instead, from the solo graph and the state of the
+loop a tiling over that dim has (``cleave.ir.update_rule.Conflict``), whatever the reducer:
 
   partial   the solo structure up to the loop state, replayed on a split of the looped dim.
             Every split computes ``F(split_i)``: the full-extent value ``m_i`` of its own
@@ -14,12 +14,13 @@ scheduler proposes for it (``cleave.ir.update_rule.Obstacle``), whatever the red
   combine   the solo graph with its loop state substituted: the full-extent value becomes
             ``M = combine_i m_i`` over the split axis (its own reducer), each accumulator becomes
             ``sum_i repair(acc_i, m_i, M)`` with the searched repair (the factor of the
-            ``Streaming`` record with ``m := m_i``, ``m' := M``), and everything behind the
+            accumulator's update with ``m := m_i``, ``m' := M``; none for one whose update
+            only accumulates), and everything behind the
             accumulators is the solo graph's own (the final divide). Built at the IR level.
 
 Both are ordinary flat graphs with the full-extent reduction in front of their sums: where
-a tiling loops the looped dim (the partial's keys, the combine's split axis) the scheduler
-finds the same conflict and serves it with a rule derived for that graph.
+a tiling loops the looped dim (the partial's keys, the combine's split axis) its tile maps
+show the same conflict, repaired by updates found for that graph.
 
 Reused from the split plumbing of searched split graphs: ``Boundary`` records and roles,
 the stored-layout record, the three-output partial, float32 at the cut, per-role
@@ -27,7 +28,7 @@ tolerances, the hand-off.
 
 The pipeline builds a pair here for a solo graph whose program asked for a split over a
 dim such a reduction reduces (``pipeline.plans.state_pair``, from ``lower(graph,
-split_factor)``), and derives each stage's own update rule.
+split_factor)``); each stage says how it is built again for its own repair.
 """
 
 from __future__ import annotations
@@ -206,8 +207,8 @@ def combine_graph(solo, full: str, rules: tuple, split_factor: int, split_pos: i
                   out_dtype: str):
     """The combine of a split pair, from the solo flat graph ``solo`` and the searched repair.
 
-    ``rules``: ``((accumulator, factor expression), ...)`` of the ``Streaming`` record, in
-    boundary order. ``split_pos``: where the split axis sits in the state tensors (after
+    ``rules``: ``((accumulator, factor expression or None), ...)`` of the solo graph's
+    ``Repair`` (``Repair.factors``), in boundary order. ``split_pos``: where the split axis sits in the state tensors (after
     the batch dims, as the partial's normalised layout puts it).
     """
     from ..ir.graph import Boundary, Graph, OutputNode
@@ -246,23 +247,26 @@ def combine_graph(solo, full: str, rules: tuple, split_factor: int, split_pos: i
         else:
             raise SplitRefused(f"{acc} {dims} is not the full-extent value {rows} with at "
                                "most one trailing axis")
-        # repair(acc_i, m_i, M) = acc_i * factor(m := m_i, m' := M); M lacks the split axis
-        try:
-            weight = build_expression(factor, {"m": m_in, "m'": top}, made, stem="state",
-                                      rows=rows, n_batch_dims=nb,
-                                      exp_cls=_exp_class(solo, full), narrow=("m'",))
-        except ValueError as e:
-            raise SplitRefused(str(e)) from e
-        repaired = Mul(dims, broadcast=broadcast, name=f"{acc}_repaired", dtype=STAT_DTYPE,
-                       out_dtype=STAT_DTYPE, n_batch_dims=nb)
-        part = repaired.inputs[0].src_node
+        summed = ReduceSum(dims, axis=split_pos, name=f"{acc}_combined", dtype=STAT_DTYPE,
+                           out_dtype=old.out_dtype)
+        if factor is None:  # its update only accumulates: the partials are summed as they are
+            part = summed.inputs[0].src_node
+        else:
+            # repair(acc_i, m_i, M) = acc_i * factor(m := m_i, m' := M); M lacks the split axis
+            try:
+                weight = build_expression(factor, {"m": m_in, "m'": top}, made, stem="state",
+                                          rows=rows, n_batch_dims=nb,
+                                          exp_cls=_exp_class(solo, full), narrow=("m'",))
+            except ValueError as e:
+                raise SplitRefused(str(e)) from e
+            repaired = Mul(dims, broadcast=broadcast, name=f"{acc}_repaired", dtype=STAT_DTYPE,
+                           out_dtype=STAT_DTYPE, n_batch_dims=nb)
+            part = repaired.inputs[0].src_node
+            wire_input(weight, repaired, 1)
+            wire_input(repaired, summed, 0)
         part.name = f"PlaceHolder_state_{acc}"
         part.boundary = Boundary(index, "")
         part._dtypes[0] = _dtype(STAT_DTYPE)
-        wire_input(weight, repaired, 1)
-        summed = ReduceSum(dims, axis=split_pos, name=f"{acc}_combined", dtype=STAT_DTYPE,
-                           out_dtype=old.out_dtype)
-        wire_input(repaired, summed, 0)
         outputs_of[acc] = summed
     # everything behind the loop state is the solo graph's own
     for acc, summed in outputs_of.items():

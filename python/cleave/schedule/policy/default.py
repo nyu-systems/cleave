@@ -17,16 +17,19 @@ from ...ir.analysis import (
 from ...ir.analysis import is_mla_value_gemm
 from ...ir.ops import Copy, Div, Matmul, Mul, ReduceMax, ReduceSum
 from ...ir.ops.elementwise import BinaryElementwise
+from ..conflicts import find as find_conflicts
+from ..conflicts import loops_under as conflict_loops
+from ..conflicts import record as record_ask
+from ..conflicts import unresolved as unresolved_asks
 from ..tiling import (
     absorbed_axis_conflict,
     absorbed_reductions,
-    carried_reductions,
     reduction_ancestors,
     scheduled_reductions,
 )
-from ..streaming import streamed
 
 import copy
+from dataclasses import replace
 import numpy as np
 import tvm
 from queue import Queue, PriorityQueue
@@ -78,10 +81,8 @@ class DefaultPolicy:
     # divide an axis (``dfs_smem_tile``); ``TCPolicy`` takes dividing steps only.
     PADDED_OUTPUT_TILES = True
 
-    def __init__(self, output_nodes, arch, force_fusion=False, flat_graph=None,
-                 honour_records=True) -> None:
+    def __init__(self, output_nodes, arch, force_fusion=False, flat_graph=None) -> None:
         self.arch = arch
-        self.honour_records = honour_records
         self.ordered_nodes = list(
             filter(
                 lambda n: not n.is_placeholder() and not n.is_output(),
@@ -107,39 +108,26 @@ class DefaultPolicy:
             self.reduction_axis_overlap_pairs,
             self.reduction_axis_overlap_descendants,
         ) = self._build_reduction_axis_overlap_pairs()
-        # TODO(david): a conflict with no update rule could instead be resolved by a
-        # nested itGraph (a two pass approach: the ancestor's own loop first); until then
-        # it keeps this pin (check this commit when implementing two pass itgraph):
-        # A descendant reduction axis that overlaps an ancestor reduction (they sum
-        # over shared source tokens) must span its FULL extent: e.g. QKNorm's QK^T
-        # matmul contracts over HD while an ancestor RMSNorm reduces sum-of-squares
-        # over the same HD. Tiling such a contraction axis below full extent makes
-        # the fused RMSNorm see only a partial-HD slice per step -> numerically
-        # wrong. Pin these axes to full extent so only correct schedules generate.
-        #
         # Asked for every pair of reductions of every step map the search rates (see
         # _kernel_rstep_map); it does not depend on the steps, so it is built once.
         self._reduction_ancestors = reduction_ancestors(self.ordered_nodes)
-        # The exception to the pin is a reduction conflict that is served
-        # (``schedule.streaming``): the ancestor is carried over the very dim its
-        # descendants reduce, whatever its op, and it carries an update rule found for each
-        # of them on this graph. The loop then advances the ancestor with the descendants
-        # and carries it; nothing is pinned, and the ancestor steps with its descendants
-        # (one group). Empty for a graph without such a record, for a policy built without
-        # its flat graph, and for one told not to honour the records (``honour_records``:
-        # the tilings the graph has without them, ``pipeline.plans._search``).
-        self.streamed = streamed(
-            self.ordered_nodes,
-            self.reduction_axis_provenance,
-            self._reduction_ancestors,
-            flat_graph,
-        ) if honour_records else {}
+        # The steps algorithm: a reduction whose value another reduction over the same dim
+        # is computed from (an ancestor of an overlap pair: the row max in front of a
+        # softmax's sums, the sum of squares of an RMS norm in front of a contraction over
+        # the normed dim) is finished before anything reads it, so it is offered its full
+        # extent only. The reductions under it are offered every step. A tiling that steps
+        # one of those has tile maps that disagree -- the ancestor holds the dim whole, the
+        # loop walks it -- and that disagreement is the conflict (``schedule.conflicts``):
+        # it is found on the candidate's tile maps, restricted to the loop's step and
+        # rated as the kernel a repair gives it (``_resolve``); whether a repair exists is
+        # asked after the walk (``emit_config``).
+        # TODO(david): a conflict with no repair could instead be resolved by a nested
+        # itGraph (a two pass approach: the ancestor's own loop first, then the loop of
+        # the reductions under it over the finished value).
         self._full_extent_reduction_axis_ids = {}
-        for (_anc, desc), axis_pairs in self.reduction_axis_overlap_pairs.items():
-            if desc in self.streamed.get(_anc, ()):
-                continue
-            self._full_extent_reduction_axis_ids.setdefault(desc, set()).update(
-                desc_ax for (_anc_ax, desc_ax) in axis_pairs
+        for (anc, _desc), axis_pairs in self.reduction_axis_overlap_pairs.items():
+            self._full_extent_reduction_axis_ids.setdefault(anc, set()).update(
+                anc_ax for (anc_ax, _desc_ax) in axis_pairs
             )
         self.compatible_reduction_groups = self._get_compatible_reduction_groups()
         self.force_fusion = force_fusion
@@ -155,7 +143,7 @@ class DefaultPolicy:
         )
         # Set only on the per-assignment copies made by ``_for_assignment``.
         self.accumulation = {}
-        self._scheduled_reductions = None  # built on first use, see _absorbed_conflict
+        self._scheduled = None  # built on first use, see _absorbed_conflict
         self._kernel_ratings = {}  # (output tile, kernel steps) -> its rating, see _rate_kernel
         # Why candidates were invalid for an absorbed axis (``_as_candidate``); a list only
         # on the per-assignment copies, which report it when no tiling is left.
@@ -688,17 +676,11 @@ class DefaultPolicy:
 
         return overlap_pairs, overlap_descendants
 
-    def _get_active_reduction_axes(self, node, rstep):
-        active_axes = set()
-        if not node.raxis:
-            return active_axes
-        for ax_id, raxis in enumerate(node.raxis):
-            step = int(rstep.get(raxis.var.name, int(raxis.dom.extent)))
-            if step < int(raxis.dom.extent):
-                active_axes.add(ax_id)
-        return active_axes
-
-    def _compute_memory_traffic(self, output_tile, rstep_map):
+    def _compute_memory_traffic(self, output_tile, rstep_map, asks=None):
+        """``(traffic, tile map, iteration tile map)`` of a step map: every node's tiles,
+        from the outputs back. ``asks`` (a dict) is filled with what every reader asked of
+        every value (``schedule.conflicts.record``); a value keeps one tile, its first
+        reader's."""
         op_tile_map = self._get_output_tile_map(output_tile)
         op_itile_map = op_tile_map.copy()
         if self.accumulation:
@@ -708,41 +690,7 @@ class DefaultPolicy:
                 itile[loop_dim] = loop_step
                 op_itile_map[node] = itile
         traffic = 0
-        irregular_fusion = False
-        active_desc_reduction_axes = {}
         for node in reversed(self.ordered_nodes):
-            # if we are not forcing fusion check whether we have
-            # reduction axis that overlaps with consumers.
-            # this is basically a way to prune dependent nodes
-            # that iterate over the same axis (e.g., vanilla attention).
-            if node.raxis and not self.force_fusion:
-                node_active_axes = self._get_active_reduction_axes(
-                    node, rstep_map.get(node, {})
-                )
-                if node_active_axes:
-                    for desc_node in self.reduction_axis_overlap_descendants.get(
-                        node, set()
-                    ):
-                        if desc_node in self.streamed.get(node, ()):
-                            continue  # carried across the loop, not fused irregularly
-                        desc_active_axes = active_desc_reduction_axes.get(desc_node)
-                        if not desc_active_axes:
-                            continue
-                        shared_axis_pairs = self.reduction_axis_overlap_pairs.get(
-                            (node, desc_node), set()
-                        )
-                        for anc_ax, desc_ax in shared_axis_pairs:
-                            if (
-                                anc_ax in node_active_axes
-                                and desc_ax in desc_active_axes
-                            ):
-                                irregular_fusion = True
-                                break
-                        if irregular_fusion:
-                            break
-
-                    active_desc_reduction_axes[node] = node_active_axes
-
             tile, itile = op_tile_map[node], op_itile_map[node]
             if self.accumulation and node in self._inter_rstep_dims:
                 # An inter reduction sums its block's slice of the axis the launch
@@ -765,6 +713,8 @@ class DefaultPolicy:
                     input_shapes[i],
                     input_iter_shapes[i],
                 )
+                if asks is not None:
+                    record_ask(asks, node, edge.src_node, input_shapes[i], input_iter_shapes[i])
                 if edge.src_node.is_placeholder():
                     nbytes = (edge.src_node.get_dtype().bits + 7) // 8
                     read_transaction_elements = self.arch.transaction_size[1] // nbytes
@@ -814,7 +764,7 @@ class DefaultPolicy:
                         * nbytes
                     )
 
-        return traffic, op_tile_map, op_itile_map, irregular_fusion
+        return traffic, op_tile_map, op_itile_map
 
     def compute_node_stride_map(self, node, td: TileDict):
         output_strides = {
@@ -1007,15 +957,16 @@ class DefaultPolicy:
         )
         return allocator.limit, cached_tensors_map
 
-    def _kernel_rstep_map(self, rstep_map):
+    def _kernel_rstep_map(self, rstep_map, carried=None):
         """The steps of the kernel ``apply_tiling`` generates for ``rstep_map``.
 
         A reduction absorbed into a descendant's loop is scheduled over its whole axis,
-        whatever step the map gives it (``schedule.tiling.absorbed_reductions``). Returns
-        ``rstep_map`` itself when nothing is absorbed.
+        whatever step the map gives it (``schedule.tiling.absorbed_reductions``); one the
+        loop carries (``carried``: ``{reduction: the loops it steps with}``) is not.
+        Returns ``rstep_map`` itself when nothing is absorbed.
         """
         absorbed = absorbed_reductions(
-            self.ordered_nodes, rstep_map, self._reduction_ancestors, self.streamed
+            self.ordered_nodes, rstep_map, self._reduction_ancestors, carried
         )
         if not absorbed:
             return rstep_map
@@ -1026,24 +977,78 @@ class DefaultPolicy:
             kernel_rstep_map[node] = steps
         return kernel_rstep_map
 
-    def _absorbed_conflict(self, rstep_map):
+    def _resolve(self, output_tile, rstep_map):
+        """``(steps, conflicts, carried, unresolved)`` of a step map: the conflicts of its
+        tile maps (``schedule.conflicts``), and the steps with each one's bigger tile
+        restricted to the step of the loop under it -- the tiling its repair builds.
+
+        A reduction the steps algorithm holds whole inside a loop that walks its dim is
+        asked for the whole dim where the loop asks for a slice: the tile maps disagree.
+        Restricted, it steps with the loop, which carries it (``carried``: ``{reduction:
+        the loops it steps with}``), and the maps agree. Detecting again finds what the
+        first disagreement hid (the max of a softmax written in its traced order shows
+        once the row sum under it steps), to a fixed point. ``unresolved``: why the maps
+        of a candidate with a conflict still disagree afterwards ("" = they agree); such a
+        tiling has no kernel. A graph in which nothing is held whole has no conflict.
+        """
+        if not self._full_extent_reduction_axis_ids:
+            return rstep_map, (), {}, ""
+        steps, carried, held = rstep_map, {}, {}
+        for _ in range(len(self._full_extent_reduction_axis_ids) + 1):
+            asks = {}
+            kernel = self._kernel_rstep_map(steps, carried)
+            self._compute_memory_traffic(output_tile, kernel, asks)
+            found = [c for c in find_conflicts(self, asks, kernel) if c.full not in held]
+            if not found:
+                break
+            steps = dict(steps)
+            for c in found:
+                full = next(n for n in self.ordered_nodes if n.name == c.full)
+                if not c.step:
+                    return rstep_map, (c,), {}, (
+                        f"{c.full} is needed whole by reductions that step its dim "
+                        f"differently ({', '.join(c.loops)})")
+                steps[full] = {**steps[full], c.axis: c.step}
+                held[c.full] = (full, c)
+            # the loops of each conflict as the restricted tiling has them: a reduction
+            # that was itself restricted steps under the ones above it
+            for full, c in held.values():
+                axis_id = next(i for i, ax in enumerate(full.raxis) if ax.var.name == c.axis)
+                carried[full] = [n for n, _ in conflict_loops(self, full, axis_id, steps)]
+        if not held:
+            return rstep_map, (), {}, ""
+        conflicts = tuple(
+            replace(c, loops=tuple(n.name for n in carried[full])) for full, c in held.values()
+        )
+        return steps, conflicts, carried, unresolved_asks(asks)
+
+    def probe_conflicts(self) -> tuple:
+        """The conflicts of the tiling the walk starts from: every reduction at its
+        smallest step, the ones the steps algorithm holds whole at their extent. What a
+        loop over a dim would have to carry, asked before any tiling is searched (a split
+        built from the loop state, ``pipeline.plans.state_pair``)."""
+        base_tile = self.get_base_tile()
+        if base_tile is None:
+            return ()
+        base = self._start_siblings_together(
+            {node: self._assign_reduce_step(node) for node in self.ordered_nodes}
+        )
+        return self._resolve(base_tile, base)[1]
+
+    def _absorbed_conflict(self, rstep_map, carried=None):
         """Why ``apply_tiling`` would refuse ``rstep_map`` over an absorbed axis, or None."""
-        if self._scheduled_reductions is None:
+        if self._scheduled is None:
             scheduled = (self.ordered_nodes, self.reduction_axis_provenance)
-            carried = self.streamed
             if self.flat_graph is not None:
                 try:
                     # The provenance apply_tiling itself decides on (split views removed).
                     scheduled = scheduled_reductions(self.flat_graph)
-                    carried = carried_reductions(self.flat_graph) if self.honour_records else {}
                 except NotImplementedError:
                     # A split apply_tiling cannot take apart: it refuses every candidate
                     # of this graph for that reason, whatever is answered here.
                     pass
-            self._scheduled_reductions = (
-                *scheduled, reduction_ancestors(scheduled[0]), carried
-            )
-        ordered_nodes, red_tokens, ancestors, carried = self._scheduled_reductions
+            self._scheduled = (*scheduled, reduction_ancestors(scheduled[0]))
+        ordered_nodes, red_tokens, ancestors = self._scheduled
         return absorbed_axis_conflict(
             ordered_nodes, rstep_map, red_tokens, ancestors, carried
         )
@@ -1076,7 +1081,11 @@ class DefaultPolicy:
         invalid. The tile maps stay those of the given steps: ``apply_tiling`` derives
         the kernel's from them, pinning the absorbed axes itself.
         """
-        kernel_rstep_map = self._kernel_rstep_map(state.rstep_map)
+        if state.unresolved:
+            cand = copy.copy(state)
+            cand.valid = False
+            return cand
+        kernel_rstep_map = self._kernel_rstep_map(state.rstep_map, state.carried)
         if kernel_rstep_map is state.rstep_map:
             return state
         if self._absorbed_refusals is not None:
@@ -1084,7 +1093,7 @@ class DefaultPolicy:
             # loop step is the one step of its intra reductions, which a kernel step map
             # holding one of them whole does not have. A step map ``apply_tiling`` refuses
             # is invalid, and why is kept for the report (``_propose_assignment_tiles``).
-            conflict = self._absorbed_conflict(state.rstep_map)
+            conflict = self._absorbed_conflict(state.rstep_map, state.carried)
             if conflict is None:
                 return state
             self._absorbed_refusals.append(conflict)
@@ -1097,7 +1106,8 @@ class DefaultPolicy:
         cand.cached_tensors_map = kernel.cached_tensors_map
         cand.grid_size, cand.block_per_SM = kernel.grid_size, kernel.block_per_SM
         cand.num_wave = kernel.num_wave
-        cand.valid = kernel.valid and self._absorbed_conflict(state.rstep_map) is None
+        cand.valid = kernel.valid and self._absorbed_conflict(
+            state.rstep_map, state.carried) is None
         return cand
 
     def compute_tile_dict(self, output_tile: list[int], rstep_map):
@@ -1106,23 +1116,25 @@ class DefaultPolicy:
 
     def _rate_steps(self, output_tile: list[int], rstep_map):
         """Tiles and cost of ``rstep_map`` at face value: every reduction at its own step
-        (an inter reduction of an accumulation assignment at its launch tile)."""
+        (an inter reduction of an accumulation assignment at its launch tile), with the
+        conflicts of its tile maps repaired (``_resolve``): the candidate holds the steps
+        the repair gives it and what it repaired (``conflicts``, ``carried``)."""
         if self.accumulation:
             rstep_map = self._assignment_rstep_map(output_tile, rstep_map)
             if rstep_map is None:
                 td = TileDict(output_tile, {}, flat_graph=self.flat_graph)
                 td.valid = False
                 return td
+        rstep_map, conflicts, carried, unresolved = self._resolve(output_tile, rstep_map)
         td = TileDict(output_tile, rstep_map, flat_graph=self.flat_graph)
         td.n_threads = DEFAULT_N_THREADS
         td.accumulation = dict(self.accumulation)
-        td.traffic, td.tile_map, td.itile_map, irregular_fusion = (
-            self._compute_memory_traffic(output_tile, rstep_map)
+        td.conflicts, td.carried, td.unresolved = conflicts, carried, unresolved
+        td.traffic, td.tile_map, td.itile_map = self._compute_memory_traffic(
+            output_tile, rstep_map
         )
         td.smem_cost, td.cached_tensors_map = self._compute_shared_memory_usage(td)
-        if td.smem_cost > self.arch.smem_cap or (
-            irregular_fusion and not self.force_fusion
-        ):
+        if td.smem_cost > self.arch.smem_cap:
             td.valid = False
             return td
         output_shape = self._get_visible_output_shape(self.canonical_output_node)
@@ -1331,11 +1343,23 @@ class DefaultPolicy:
         row sum at 32, and the softmax had no tiling at all).
 
         Such members start at the largest of their own smallest steps: none goes below
-        what it asked for, and from there the lockstep keeps them equal. A member whose
-        axis is pinned to its full extent, or that cannot take that step, is left as it
-        is; so is any reduction that shares no axis with a member of its group.
+        what it asked for, and from there the lockstep keeps them equal. A reduction held
+        whole above them walks its dim at their step once the tiling is repaired
+        (``_resolve``), so the smallest step it would take on its own counts as theirs
+        do. A member whose axis is pinned to its full extent, or that cannot take that
+        step, is left as it is; so is any reduction that shares no axis with a member of
+        its group and sits under no reduction that is held whole.
         """
         aligned = dict(base_iter_map)
+
+        def own_start(node) -> int:
+            """The smallest step ``node`` would take if it were not held whole."""
+            held = self._full_extent_reduction_axis_ids.pop(node)
+            try:
+                return int(self._assign_reduce_step(node)[node.raxis[0].var.name])
+            finally:
+                self._full_extent_reduction_axis_ids[node] = held
+
         for group in self.compatible_reduction_groups:
             members = [
                 n
@@ -1358,10 +1382,18 @@ class DefaultPolicy:
                     )
                 )
             for nodes, _ in clusters:
-                if len(nodes) < 2:
+                above = [
+                    anc for (anc, desc) in self.reduction_axis_overlap_pairs
+                    if desc in nodes and len(anc.raxis) == 1
+                    and anc in self._full_extent_reduction_axis_ids
+                ]
+                if len(nodes) < 2 and not above:
                     continue
                 names = [n.raxis[0].var.name for n in nodes]
-                start = max(int(base_iter_map[n][name]) for n, name in zip(nodes, names))
+                start = max(
+                    [int(base_iter_map[n][name]) for n, name in zip(nodes, names)]
+                    + [own_start(anc) for anc in above]
+                )
                 for node, name in zip(nodes, names):
                     if start in self.get_node_reduce_step_candidates(node)[name]:
                         aligned[node] = {**base_iter_map[node], name: start}
@@ -1384,7 +1416,12 @@ class DefaultPolicy:
 
         return smem_tile_candidates
 
-    def emit_config(self, topk, accept=None):
+    def emit_config(self, topk, accept=None, repair=None):
+        """The top ``topk`` candidates. ``repair`` is asked about every candidate of a graph
+        in which the steps algorithm holds a reduction whole: it gives a candidate whose
+        tile maps had conflicts their repair (``TileDict.repairs``) and says whether the
+        candidate stays. Without one, a candidate with a conflict has no kernel and is
+        dropped. ``accept`` drops candidates too; both before the cut."""
         if self.reduction_groups:
             smem_tile_candidates = self._propose_assignment_tiles()
         else:
@@ -1397,6 +1434,10 @@ class DefaultPolicy:
                 c for c in smem_tile_candidates if not self._reads_placeholder_unevenly(c)
             ]
         smem_tile_candidates = self.get_num_threads(smem_tile_candidates)
+        if repair is None:
+            smem_tile_candidates = [c for c in smem_tile_candidates if not c.conflicts]
+        elif self._full_extent_reduction_axis_ids:
+            smem_tile_candidates = [c for c in smem_tile_candidates if repair(c)]
         if accept is not None:
             smem_tile_candidates = [c for c in smem_tile_candidates if accept(c)]
 
@@ -1645,12 +1686,6 @@ class DefaultPolicy:
         }
 
         def are_compatible(node1, node2):
-            # 0. a carried full-extent value steps with the reductions that loop under it
-            if node2 in self.streamed.get(node1, ()) or node1 in self.streamed.get(
-                node2, ()
-            ):
-                return True
-
             # 1. intersecting ancestor path
             if not memo_ancestors[node1].intersection(memo_ancestors[node2]):
                 return False
@@ -1698,11 +1733,9 @@ class DefaultPolicy:
 
 
 class TCPolicy(DefaultPolicy):
-    def __init__(self, output_nodes, arch, force_fusion=False, flat_graph=None,
-                 honour_records=True):
+    def __init__(self, output_nodes, arch, force_fusion=False, flat_graph=None):
         super().__init__(
             output_nodes, arch, force_fusion=force_fusion, flat_graph=flat_graph,
-            honour_records=honour_records,
         )
         self.wmma = [64, 32, 32]  # M, N, K
 

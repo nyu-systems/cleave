@@ -139,7 +139,7 @@ def retest(flat_graph, conflict, recipe, updates) -> bool:
         leaves = ("a", "r") if state == full else ("a", "r", "m", "m'")
         if not well_formed(update, leaves, own) or not engine.emits(update, own, full):
             return False
-    looped = engine.looped_dim(recipe, flat_graph, full)
+    looped = engine.looped_dim(recipe, flat_graph, full, loops)
     cases, own_cases = engine.reference_data(ref.Flat(recipe, flat_graph, full, loops, looped))
     for state, update in updates:
         leaves, target, _, excluded = engine.hole_blocks(

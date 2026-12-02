@@ -1,37 +1,27 @@
-"""Reduction conflicts: a loop that sits under a value which needs the whole looped dim.
+"""The repair of a tiling whose tile maps had a conflict, on the scheduled graph.
 
-A reduction over a dim whose operand is computed from another reduction over that same dim
-cannot simply be looped: every iteration would need the finished value of the other one
-(the row max of ``exp(x - max(x)) / sum(...)``, the sum of ``exp(x - sum(x))``, the sum of
-squares of an RMS norm in front of a contraction over the normed dim). The policy pins such
-a reduction to its full extent, and a row longer than one tile has no tiling.
+A tiling can step a reduction under a value that needs the whole dim: a reduction over that
+dim whose finished value the loop reads (the row max of ``exp(x - max(x)) / sum(...)``, the
+sum of ``exp(x - sum(x))``). Its tile maps disagree (``schedule.conflicts``), and the
+policy restricts the bigger tile to the loop's step: the loop walks the value's dim too.
+What it then holds per iteration is the value over the tiles so far, and everything the
+loop accumulated was computed from an older one. The second pass says how each of them
+becomes the next (``cleave.pipeline.update``): the candidate carries a ``Repair``
+(``cleave.ir.update_rule``) per conflict, and ``apply_tiling`` writes it on the conflict's
+reduction of the graph it schedules.
 
-Every such pair is a *conflict* (:func:`obstacles`, one ``Obstacle`` per ancestor: the
-ancestor and the reductions under it that reduce a dim it reduces). Which op the ancestor
-or its descendants are plays no part: it is the overlap of their reduced dims. Every
-conflict goes to the update search (``cleave.pipeline.update``), which tests candidate
-updates against the program itself; one it finds no rule for keeps its pin.
+:func:`assemble`, called at the tail of ``apply_tiling`` on the loop it always built, makes
+that reduction state of the loop (starting at its class's ``carry_init``) and gives each
+reduction under it its update through the loop-carried mechanism (``GraphNode.carry``,
+``Graph.lag_nodes``, ``Graph.accum_scale``). Nothing is scheduled again. A tiling the loop
+cannot carry it in is dropped (``RepairRefused``).
 
-It is *served* where an update rule was found for every descendant: the full-extent node
-carries a ``Streaming`` record (``cleave.ir.update_rule``) whose key is the key of the very
-graph it sits on (:func:`streamed`). Then the policy lets the descendants step (no pin),
-steps the full-extent value with them, and ``apply_tiling`` builds the one loop it always
-built; the tilings that hold the dim whole stay candidates too. :func:`assemble`, called at
-the tail of ``apply_tiling``, makes the full-extent value carried state (starting at its
-class's ``carry_init``) and puts the repair in front of each accumulator through the
-loop-carried mechanism (``GraphNode.carry``, ``Graph.lag_nodes``, ``Graph.accum_scale``).
-A tiling that cannot carry it is dropped (``StreamingRefused``, and
-``tiling._refuse_carried_out_of_step``: a carried value stepped differently from a
-descendant that iterates, or stepped while one that reads its finished value is not).
-
-A graph without a record never gets past the first line of :func:`streamed`: the policy and
-the assembly are inert for it.
+A tiling without a conflict has no repair, and nothing here runs for it.
 """
 
 from __future__ import annotations
 
 import re
-from collections import Counter
 from dataclasses import dataclass
 
 from ..core.errors import ScheduleRejected
@@ -39,81 +29,22 @@ from ..ir.graph import AccumEdge, ComputeOpNode, Graph, Iterator
 from ..ir.graph_utils import edit_graph, graph_tiers, tmap_by_name
 from ..ir.ops import Copy, Exp, Matmul, wire_input
 from ..ir.rolling import STAT_DTYPE, build_expression, check_expression
-from ..ir.update_rule import Conflict as Obstacle, Repair as Streaming, conflict_key as loop_key
+from ..ir.update_rule import conflict_key
 
-__all__ = [
-    "FOREIGN_RECORD", "Obstacle", "Site", "Streaming", "StreamingRefused", "assemble",
-    "carry_early", "obstacles", "recorded", "sites", "streamed", "streaming_accept",
-]
+__all__ = ["FOREIGN_REPAIR", "RepairRefused", "Site", "assemble", "carry_early", "sites"]
 
-# A record is honoured only on the graph it was derived for (``update_rule.loop_key``).
-FOREIGN_RECORD = "its update rule was derived for another graph"
+# A repair is used only on the graph it was found for (``update_rule.conflict_key``).
+FOREIGN_REPAIR = "its repair was found for another graph"
 
 
-class StreamingRefused(ScheduleRejected):
+class RepairRefused(ScheduleRejected):
     """This tiling cannot carry the full-extent value; the candidate is dropped."""
 
 
-# ----------------------------------------------------------------------------- detection
-
-
-def obstacles(ordered_nodes, red_tokens, ancestors) -> list:
-    """Every reduction conflict of a flat graph, whatever its ops: per ancestor reduction,
-    the descendant reductions that reduce a dim it reduces -- the overlap the policy pins by
-    (``DefaultPolicy._build_reduction_axis_overlap_pairs``, any axis of the ancestor against
-    any axis of the descendant). ``red_tokens`` is ``build_reduction_axis_provenance``,
-    ``ancestors`` is ``tiling.reduction_ancestors``; both are what the policy already has.
-    """
-    reductions = [n for n in ordered_nodes if n in red_tokens and len(n.raxis) > 0]
-    found = []
-    for full in reductions:
-        axes = [t for t in red_tokens[full] if t]
-        if not axes:
-            continue
-        loops = [
-            d for d in reductions
-            if d is not full and full in ancestors.get(d, ()) and any(
-                a & t for a in axes for t in red_tokens[d] if t)
-        ]
-        if loops:
-            found.append(Obstacle(full.name, tuple(d.name for d in loops)))
-    return found
-
-
-def _honoured(record, flat_graph, full: str, loops: tuple) -> bool:
-    """Whether ``record`` was derived for ``loops`` under ``full`` on ``flat_graph``."""
-    return (flat_graph is not None and tuple(record.loops) == tuple(loops)
-            and record.key == loop_key(flat_graph, full, tuple(loops)))
-
-
-def streamed(ordered_nodes, red_tokens, ancestors, flat_graph=None) -> dict:
-    """``{full-extent node: [looped descendants]}`` for the conflicts of a flat graph that
-    are served: carrying a rule for every descendant, derived for this very graph.
-
-    ``ordered_nodes`` are the op nodes of ``flat_graph`` (or of a clone of it); the record
-    is honoured only where its loops are the obstacle's and its key is
-    ``loop_key(flat_graph, ...)``. Anything else keeps the pin, and ``flat_graph`` is told
-    why (``streaming_refusals``). Without ``flat_graph`` (a policy built by hand) nothing
-    is served.
-    """
-    if flat_graph is None or not any(
-            getattr(n, "streaming", None) is not None for n in ordered_nodes):
-        return {}
-    by_name = {n.name: n for n in ordered_nodes}
-    served = {}
-    for ob in obstacles(ordered_nodes, red_tokens, ancestors):
-        record = getattr(by_name[ob.full], "streaming", None)
-        if record is None:
-            continue
-        if not _honoured(record, flat_graph, ob.full, ob.loops):
-            refusals = getattr(flat_graph, "streaming_refusals", None)
-            if refusals is None:
-                refusals = flat_graph.streaming_refusals = []
-            if f"{ob.full}: {FOREIGN_RECORD}" not in refusals:
-                refusals.append(f"{ob.full}: {FOREIGN_RECORD}")
-            continue
-        served[by_name[ob.full]] = [by_name[name] for name in ob.loops]
-    return served
+def _foreign(record, flat_graph, full: str) -> bool:
+    """Whether ``record`` was found for another graph than ``flat_graph``."""
+    return flat_graph is None or record.full != full or record.key != conflict_key(
+        flat_graph, full, tuple(record.loops))
 
 
 # ------------------------------------------------------------------------------ assembly
@@ -213,8 +144,8 @@ class Site:
     repaired: tuple  # names of the accumulators that got a repair
 
 
-def _refused(node, text) -> StreamingRefused:
-    return StreamingRefused(f"{node.name}: {text}")
+def _refused(node, text) -> RepairRefused:
+    return RepairRefused(f"{node.name}: {text}")
 
 
 def _other_lead(flat_graph, full, acc):
@@ -236,7 +167,7 @@ def _other_lead(flat_graph, full, acc):
     unit dim comes from nowhere (one head, MLA decode's batch of one), and so does a dim
     the analysis does not follow through a view (the heads of a split partial)."""
     if flat_graph is None:
-        return None  # a record is served only for the graph its key was derived from
+        return None  # a repair is used only on the graph it was found for
     from .tiling import _scheduled_axes
 
     tokens = {(n.name, out): t for (n, out), t in _scheduled_axes(flat_graph).out_tokens.items()}
@@ -253,7 +184,7 @@ def _other_lead(flat_graph, full, acc):
 
 
 def _locate(tier, owner, full, record, flat_graph=None):
-    """Classify one recorded full-extent node from the tier that was built (read-only).
+    """Classify one full-extent node with a repair from the tier that was built (read-only).
 
     ``None``: its dim is whole in the tile it is computed from (the main tier, or a loop
     that steps another dim): the flat graph's own max is right as it stands. A ``Site``:
@@ -335,7 +266,7 @@ def _locate(tier, owner, full, record, flat_graph=None):
         try:
             check_expression(factor, stem=full.name)
         except ValueError as e:
-            raise StreamingRefused(str(e)) from e
+            raise RepairRefused(str(e)) from e
     return Site(full.name, where, axis, extent, block, step, tuple(n.name for n in under))
 
 
@@ -357,7 +288,7 @@ def _exp_class(full, tier):
 
 
 def carry_early(main, rstep_map) -> None:
-    """Register every recorded full-extent value that its loop steps as carried state of
+    """Register every full-extent value with a repair that its loop steps as carried state of
     that loop, while ``apply_tiling`` is still building (before the main node list is
     walked from the outputs): a value that is also read OUTSIDE the loop -- the max a split
     partial returns next to its sums -- has to leave the loop as an accumulator, like any
@@ -367,7 +298,7 @@ def carry_early(main, rstep_map) -> None:
         if owner is None:
             continue
         for node in list(tier.nodes):
-            if getattr(node, "streaming", None) is None or node not in rstep_map:
+            if getattr(node, "repair", None) is None or node not in rstep_map:
                 continue
             steps = list(rstep_map[node].values())
             if steps and int(steps[0]) < int(node.raxis[0].dom.extent):
@@ -408,37 +339,36 @@ def _carry(tier, owner, full, record, site, taken):
             tier.accum_scale[acc] = factors[acc.name]
     if exp is not None and _weighted_slices(tier, exp, accs):
         tier.loop_kind = "serial"
-    full.streaming, full.streamed = None, site  # served on this (tiled) copy
+    full.repair, full.site = None, site  # repaired on this (tiled) copy
 
 
-def recorded(graph) -> list:
-    """Full-extent nodes of a flat or tiled graph that carry a record: ``(tier, owner, node)``."""
+def _to_repair(graph) -> list:
+    """The nodes of a tiled graph that carry a repair: ``(tier, owner, node)``."""
     return [
         (tier, owner, n)
         for tier, owner in graph_tiers(graph)
         for n in tier.nodes
-        if getattr(n, "streaming", None) is not None
+        if getattr(n, "repair", None) is not None
     ]
 
 
 def sites(tiled) -> list:
-    """The ``Site`` of every full-extent value of a tiled graph that :func:`assemble` served."""
-    return [n.streamed for tier, _ in graph_tiers(tiled) for n in tier.nodes
-            if getattr(n, "streamed", None) is not None]
+    """The ``Site`` of every full-extent value of a tiled graph that :func:`assemble`
+    made carried state of its loop."""
+    return [n.site for tier, _ in graph_tiers(tiled) for n in tier.nodes
+            if getattr(n, "site", None) is not None]
 
 
 def assemble(tiled: Graph, flat_graph=None) -> Graph:
-    """Serve every recorded full-extent value of a tiled graph, in place.
+    """Apply every repair of a tiled graph, in place.
 
-    ``flat_graph`` is the graph the tiling is of. A record is consumed only where it was
-    derived for that graph (the check ``streamed`` makes for the policy, made again here
-    before anything is edited). ``StreamingRefused`` if a value cannot be served by this
-    tiling; nothing has been edited then. A value whose dim is whole where it is computed
-    needs nothing.
+    ``flat_graph`` is the graph the tiling is of. A repair is used only where it was found
+    for that graph (checked before anything is edited). ``RepairRefused`` if this tiling
+    cannot carry a value; nothing has been edited then.
     """
     plan, claimed = [], set()
-    for tier, owner, full in recorded(tiled):
-        record = full.streaming
+    for tier, owner, full in _to_repair(tiled):
+        record = full.repair
         site = _locate(tier, owner, full, record, flat_graph)
         if site is None:
             if any(full is n for n in tier.accum_nodes):
@@ -448,8 +378,8 @@ def assemble(tiled: Graph, flat_graph=None) -> Graph:
                 raise _refused(full, f"the loop of {owner.name} carries it but does not step "
                                      "the dim it reduces")
             continue
-        if not _honoured(record, flat_graph, full.name, record.loops):
-            raise _refused(full, FOREIGN_RECORD)
+        if _foreign(record, flat_graph, full.name):
+            raise _refused(full, FOREIGN_REPAIR)
         # One factor per accumulator (``Graph.accum_scale``): a sum that two carried values
         # repair (``sum(pa * pb)`` under the maxes of two softmaxes) would keep the factor
         # of the last one only. ``_locate`` reads the tier as it is, before either is added.
@@ -464,46 +394,11 @@ def assemble(tiled: Graph, flat_graph=None) -> Graph:
     taken = {n.name for tier, _ in graph_tiers(tiled) for n in tier.nodes}
     with edit_graph(tiled):
         for tier, owner, full, site in plan:
-            _carry(tier, owner, full, full.streaming, site, taken)
+            _carry(tier, owner, full, full.repair, site, taken)
     return tiled
 
 
-def streaming_accept(flat_graph):
-    """``search_tiling(accept=...)`` filter for a graph with a recorded full-extent value,
-    else ``None``: a candidate is kept iff the default build schedules it (the same
-    ``schedule_kernel`` the build calls), decided before the top-k cut. ``accept.reasons``
-    counts the refusals by reason; ``accept.whole`` counts, by reason, the refused tilings
-    that reduce every conflict's ancestor without a record in one step (its row fitted one
-    block, so the tiling was refused for something else).
-
-    Also for a graph whose conflict is NOT served (``streaming_refusals`` lists why): the
-    policy still steps such an ancestor on its own while its descendants are pinned, and
-    every one of those tilings is refused by ``apply_tiling`` (its value would be needed
-    per iteration and whole at once).
-    """
-    if not recorded(flat_graph) and not getattr(flat_graph, "streaming_refusals", None):
-        return None
-    from .tiling import _iterative_reductions, reduction_ancestors, schedule_kernel, \
-        scheduled_reductions
-
-    try:
-        nodes, red = scheduled_reductions(flat_graph)
-        fulls = {ob.full for ob in obstacles(nodes, red, reduction_ancestors(nodes))}
-    except NotImplementedError:
-        fulls = set()
-    held = [n for tier, _ in graph_tiers(flat_graph) for n in tier.nodes
-            if n.name in fulls and getattr(n, "streaming", None) is None
-            and len(n.raxis) > 0]
-
-    def accept(cand) -> bool:
-        try:
-            schedule_kernel(cand)
-        except ScheduleRejected as e:
-            accept.reasons[_reason_key(e)] += 1
-            if not _iterative_reductions(held, cand.rstep_map):
-                accept.whole[_reason_key(e)] += 1
-            return False
-        return True
-
-    accept.reasons, accept.whole = Counter(), Counter()
-    return accept
+def reason_key(error) -> str:
+    """A refusal's first line with bare numbers folded, so one reason counts once whatever
+    the tile sizes were. Digits that belong to a name (``exp_5``) are kept."""
+    return _reason_key(error)

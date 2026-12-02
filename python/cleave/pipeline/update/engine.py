@@ -186,8 +186,8 @@ def emittable_updates(hole: Hole, leaves, target, excluded, *, cases: int, budge
     return sorted(found, key=lambda u: (size(u), show(u)))
 
 
-def looped_dim(recipe, flat_graph, full: str):
-    looped = recipe.looped(flat_graph, full)
+def looped_dim(recipe, flat_graph, full: str, loops=()):
+    looped = recipe.looped(flat_graph, full, loops)
     if looped is None:
         looped = ref.probe_looped(recipe, full)
     if looped is None:
@@ -222,7 +222,7 @@ def reference_data(flat) -> tuple:
 
 def _run(d, flat_graph, recipe, max_budget, rank_cases, t0):
     full, loops = d.full, d.loops
-    looped = looped_dim(recipe, flat_graph, full)
+    looped = looped_dim(recipe, flat_graph, full, loops)
     flat = d.flat = ref.Flat(recipe, flat_graph, full, loops, looped, dtype="float32")
     cases, own_cases = reference_data(flat)
     d.references = cases

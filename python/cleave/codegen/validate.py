@@ -225,12 +225,11 @@ class GraphValidator:
             return None if not isinstance(it, Iterator) else [t for t in it.tile_size if t != 1]
 
         for node in graph.nodes:
-            # A full-extent value whose update rule (``node.streaming``) is still on it was
-            # not assembled. That is right where its dim is whole in the tile it is computed
-            # from, and wrong in a loop that carries it or steps its dim: without the lag
-            # copy and the repairs the sums next to it would be relative to its value over one
-            # slice.
-            if is_main or getattr(node, "streaming", None) is None:
+            # A full-extent value whose repair (``node.repair``) is still on it was not
+            # assembled. That is wrong in a loop that carries it or steps its dim: without
+            # the lag copy and the updates the sums next to it would be relative to its
+            # value over one slice.
+            if is_main or getattr(node, "repair", None) is None:
                 continue
             sliced = False
             operand = node.inputs[0].src_node
@@ -239,7 +238,7 @@ class GraphValidator:
                 axis = node.position_in(it)
                 sliced = axis is not None and it.tile_size[axis] != it.shape[axis]
             assert id(node) not in accum and not sliced, (
-                f"{where}: {node.name!r} has an update rule that was not assembled; "
+                f"{where}: {node.name!r} has a repair that was not assembled; "
                 "emitting it as a plain reduction would reduce one slice."
             )
 

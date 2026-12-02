@@ -20,9 +20,9 @@ full-extent value reduces; several symbols tied by a contraction are resized tog
 
 ``key`` is a digest of everything ``at`` and ``looped`` read (the kind, the dtype, the
 symbols with their extents, and the structure or the program the graph is built from).
-Two graphs of one loop structure (``update_rule.loop_key``, which has no extents) can have
-different recipes; a refusal that depends on the recipe is kept under both keys
-(``pipeline.update.derive``), a rule under the loop structure's alone.
+Two graphs of one loop structure (``update_rule.conflict_key``, which has no extents) can
+have different recipes; a refusal that depends on the recipe is kept under both keys
+(``pipeline.update.derive``), a repair under the loop structure's alone.
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ class Recipe:
     sizes: dict  # symbol -> the extent the first pass tests at
     dtype: str  # the dtype the program's own graph is lowered in
     build: Callable = field(repr=False)  # (sizes, dtype) -> Graph
-    find_looped: Callable = field(repr=False)  # (flat_graph, full) -> symbol | frozenset | None
+    find_looped: Callable = field(repr=False)  # (flat_graph, full, loops) -> symbol | frozenset | None
     origin: Any = field(default=None, repr=False)
     made_of: Any = field(default=None, repr=False)  # what ``build`` reads besides ``symbols``
 
@@ -57,10 +57,11 @@ class Recipe:
         """The flat graph with ``sizes`` (symbol -> extent) in ``dtype``."""
         return self.build(dict(sizes), dtype)
 
-    def looped(self, flat_graph, full: str):
-        """The symbol(s) of the dim ``full`` reduces, read off the provenance the scheduler
-        pins by; None where the provenance does not name them (the caller then probes)."""
-        return self.find_looped(flat_graph, full)
+    def looped(self, flat_graph, full: str, loops=()):
+        """The symbol(s) of the dim ``full`` reduces and the reductions ``loops`` under it
+        walk, read off the scheduler's axis provenance; None where the provenance does not
+        name them (the caller then probes)."""
+        return self.find_looped(flat_graph, full, tuple(loops))
 
     # ------------------------------------------------------------------ constructors
 
@@ -74,7 +75,7 @@ class Recipe:
         def build(sizes, dtype):
             return _one_graph(g.structure, sizes, dtype)
 
-        def find(flat_graph, full):
+        def find(flat_graph, full, loops=()):
             inputs = [op for op in g.structure if op["op_type"] == "kn_input_op"]
 
             def symbol(index, axis):
@@ -83,7 +84,7 @@ class Recipe:
                 dims = _tensor_dims(inputs[index]["output_tensors"][0])
                 return dims[axis] if axis < len(dims) else None
 
-            return _looped_from_tokens(flat_graph, full, symbol, set(g.symbol_map),
+            return _looped_from_tokens(flat_graph, full, loops, symbol, set(g.symbol_map),
                                        ranks=[len(_tensor_dims(op["output_tensors"][0]))
                                               for op in inputs])
 
@@ -100,7 +101,7 @@ class Recipe:
         def build(sizes, dtype):
             return _one_graph(program.to_graph_structure(sizes), None, dtype)
 
-        def find(flat_graph, full):
+        def find(flat_graph, full, loops=()):
             def symbol(index, axis):
                 if program is None or index is None or index >= len(program.inputs):
                     return None
@@ -108,7 +109,7 @@ class Recipe:
                 d = dims[axis] if axis < len(dims) else None
                 return d.name if isinstance(d, Dim) else None
 
-            return _looped_from_tokens(flat_graph, full, symbol, set(symbols),
+            return _looped_from_tokens(flat_graph, full, loops, symbol, set(symbols),
                                        ranks=[len(s.dims) for s in getattr(program, "inputs", ())])
 
         made_of = program.fingerprint() if program is not None else g.structure
@@ -138,7 +139,8 @@ class Recipe:
             return lower_partial(g, full_op, acc_ops, f, symbol_map=sizes, dtype=dtype)
 
         return cls("partial", symbols, {s: int(s) for s in symbols}, g.dtype, build,
-                   lambda flat_graph, name: inner, g, [g.structure, full, list(accs)])
+                   lambda flat_graph, name, loops=(): inner, g,
+                   [g.structure, full, list(accs)])
 
     @classmethod
     def combine(cls, g, full: str, rules: tuple, split_pos: int, out_dtype: str, *, solo=None,
@@ -161,7 +163,7 @@ class Recipe:
             return combine_graph(base, full, rules, f, split_pos, dtype)
 
         return cls("combine", symbols, {s: int(s) for s in symbols}, out_dtype, build,
-                   lambda flat_graph, name: factor, g,
+                   lambda flat_graph, name, loops=(): factor, g,
                    [g.structure, full, [[a, f] for a, f in rules], int(split_pos)])
 
 
@@ -203,25 +205,22 @@ def _one_graph(structure, symbol_map, dtype):
     return bundles[0][0]
 
 
-def _looped_from_tokens(flat_graph, full: str, symbol, known: set, ranks: list):
-    """The symbol(s) behind the reduction axis of ``full`` and of the reductions that loop
-    under it: each provenance token names ``(placeholder, dim)``; the placeholder's
-    ``input_index`` says which input it is and ``symbol(index, dim)`` names the symbol of
-    that axis. None when a token does not name a known symbol (a placeholder declared in
-    another rank than its input, a literal dim): the caller probes instead."""
-    from ...schedule.streaming import obstacles
-    from ...schedule.tiling import reduction_ancestors, scheduled_reductions
+def _looped_from_tokens(flat_graph, full: str, loops: tuple, symbol, known: set, ranks: list):
+    """The symbol(s) behind the reduction axis of ``full`` and of the reductions ``loops``
+    that loop under it: each provenance token names ``(placeholder, dim)``; the
+    placeholder's ``input_index`` says which input it is and ``symbol(index, dim)`` names
+    the symbol of that axis. None when a token does not name a known symbol (a placeholder
+    declared in another rank than its input, a literal dim): the caller probes instead."""
+    from ...schedule.tiling import scheduled_reductions
 
     nodes, red = scheduled_reductions(flat_graph)
     by_name = {n.name: n for n in nodes}
     if full not in by_name or not red.get(by_name[full]):
         return None
     tokens = set(red[by_name[full]][0])
-    for ob in obstacles(nodes, red, reduction_ancestors(nodes)):
-        if ob.full == full:
-            for name in ob.loops:
-                if red.get(by_name[name]):
-                    tokens |= set(red[by_name[name]][0])
+    for name in loops:
+        if name in by_name and red.get(by_name[name]):
+            tokens |= set(red[by_name[name]][0])
     placeholders = {id(e.src_node): e.src_node for n in nodes for e in n.inputs
                     if e.src_node.is_placeholder()}
     found = set()
