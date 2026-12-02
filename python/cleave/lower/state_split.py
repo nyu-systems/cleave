@@ -164,7 +164,7 @@ def lower_partial(searched, full_op: int, acc_ops: tuple, split_factor: int, *,
     from .split import _augment_split_symbol_mapping
 
     dtype = dtype or searched.dtype
-    partial, factor, looped, inner = partial_structure(searched.structure, full_op, acc_ops)
+    partial, factor, _, _ = partial_structure(searched.structure, full_op, acc_ops)
     local = _augment_split_symbol_mapping(
         [partial], dict(symbol_map or searched.symbol_map), symbolic_split_factor=factor,
         split_factor=int(split_factor))
@@ -178,9 +178,7 @@ def lower_partial(searched, full_op: int, acc_ops: tuple, split_factor: int, *,
         out._dtypes[0] = DataType(STAT_DTYPE)
     # The kernel returns the full-extent value first: the policy walks a graph from its
     # outputs in order, and that value lets its operand go once what reads it has.
-    graph = Graph(nodes=find_topo_sort([shift] + outs[:-1]))
-    graph.split_symbols = dict(factor=factor, looped=looped, inner=inner)
-    return graph
+    return Graph(nodes=find_topo_sort([shift] + outs[:-1]))
 
 
 def split_position(solo, full: str, partial) -> int:

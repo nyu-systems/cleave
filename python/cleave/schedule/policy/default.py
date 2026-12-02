@@ -109,10 +109,7 @@ class DefaultPolicy:
             self.ordered_nodes, self.output_axis_provenance,
             self.reduction_operand_provenance,
         )
-        (
-            self.reduction_axis_overlap_pairs,
-            self.reduction_axis_overlap_descendants,
-        ) = self._build_reduction_axis_overlap_pairs()
+        self.reduction_axis_overlap_pairs = self._build_reduction_axis_overlap_pairs()
         # Asked for every pair of reductions of every step map the search rates (see
         # _kernel_rstep_map); it does not depend on the steps, so it is built once.
         self._reduction_ancestors = reduction_ancestors(self.ordered_nodes)
@@ -651,7 +648,6 @@ class DefaultPolicy:
             n for n in self.ordered_nodes if n in self.reduction_axis_provenance
         ]
         overlap_pairs = {}
-        overlap_descendants = {}
         memo_ancestors = {
             n: [
                 a
@@ -677,9 +673,8 @@ class DefaultPolicy:
 
                 if shared_axis_pairs:
                     overlap_pairs[(anc_node, desc_node)] = shared_axis_pairs
-                    overlap_descendants.setdefault(anc_node, set()).add(desc_node)
 
-        return overlap_pairs, overlap_descendants
+        return overlap_pairs
 
     def _compute_memory_traffic(self, output_tile, rstep_map, asks=None):
         """``(traffic, tile map, iteration tile map)`` of a step map: every node's tiles,

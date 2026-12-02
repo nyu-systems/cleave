@@ -13,9 +13,6 @@ def partial_name(node: Node) -> str:
 class SplitEmitter:
     """Split-k: a partial graph and a combine graph emitted as one two-kernel prim_func."""
 
-    def _get_partial_name(self, node: Node) -> str:
-        return partial_name(node)
-
     def _gen_split_kernel(self, graphs: Sequence[Graph]):
         assert (
             len(graphs) == 2

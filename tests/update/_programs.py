@@ -79,12 +79,6 @@ def scaled_rows(x: cl.Tensor["R", "C"], v: cl.Tensor["C", "D"]):
     return (e @ v) / cl.sum(e, -1, keepdim=True)
 
 
-def tenth_rows(x: cl.Tensor["R", "C"], v: cl.Tensor["C", "D"]):
-    """``exp((x - max(x)) * 0.1)``: a constant that is no decimal in binary."""
-    e = cl.exp((x - _max(x)) * 0.1)
-    return (e @ v) / cl.sum(e, -1, keepdim=True)
-
-
 def left_constant(x: cl.Tensor["R", "C"], v: cl.Tensor["C", "D"]):
     """``1 / exp(max(x) - x)``: a constant on the LEFT of a division between the max and
     the sums (the same softmax weights as ``flash_rows``)."""
@@ -95,13 +89,6 @@ def left_constant(x: cl.Tensor["R", "C"], v: cl.Tensor["C", "D"]):
 def divided_rows(x: cl.Tensor["R", "C"], w: cl.Tensor["R", "C"], v: cl.Tensor["C", "D"]):
     """``exp(x - max(x)) / w``: a division by an input between the max and the sums."""
     e = cl.exp(x - _max(x)) / w
-    return (e @ v) / cl.sum(e, -1, keepdim=True)
-
-
-def self_divided_rows(x: cl.Tensor["R", "C"], v: cl.Tensor["C", "D"]):
-    """``exp(s) / (s - 1)`` with ``s = x - max(x)``: a divisor computed from the max."""
-    s = x - _max(x)
-    e = cl.exp(s) / (s - 1.0)
     return (e @ v) / cl.sum(e, -1, keepdim=True)
 
 

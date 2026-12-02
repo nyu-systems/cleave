@@ -25,7 +25,6 @@ class TilelangCodeGen(KernelEmitter, SplitEmitter, OperandResolver, MacroEmitter
     def __init__(self, apply_rasterization: int = 16, debug: bool = False):
         self.apply_rasterization = apply_rasterization
         self.debug = debug
-        self.all_names = set()
         self._reset()
 
     def _reset(self):

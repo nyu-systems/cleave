@@ -337,7 +337,7 @@ def test_read_declared_inputs_lower_as_plain_inputs():
     p = Program("read")
     M, K = p.dims(M=16, K=32)
     x = p.input("x", (M, K))
-    s = p.input("s", (M, 1), cl.f32, sample=lambda x: cl.log(cl.sum(cl.exp(x), -1, keepdim=True)))
+    p.input("s", (M, 1), cl.f32, sample=lambda x: cl.log(cl.sum(cl.exp(x), -1, keepdim=True)))
     y = p.input("y", (M, K), equals=lambda x, s: x - s)
     p.output(y * 2.0 + x)
     plain = Program("read")
