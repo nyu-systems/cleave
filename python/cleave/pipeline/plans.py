@@ -166,7 +166,7 @@ def state_pair(graph: SearchedGraph, ir, split_factor: int) -> list:
             n=len(served), names=", ".join(n.name for n in served)))
     (node,) = served
     full, record = node.name, node.streaming
-    accs, rules = tuple(record.loops), tuple(record.rules)
+    accs, rules = tuple(record.loops), tuple(record.factors().items())
     try:
         full_op, acc_ops = op_indices(ir, full, accs)
         partial = lower_partial(graph, full_op, acc_ops, f)

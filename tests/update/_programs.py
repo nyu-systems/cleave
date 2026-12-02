@@ -11,7 +11,7 @@ import functools
 import cleave.lang as cl
 from cleave import pipeline as P
 from cleave.frontend import trace
-from cleave.ir.update_rule import loop_key
+from cleave.ir.update_rule import conflict_key
 from cleave.pipeline.superopt import GraphSet
 from cleave.pipeline.update import engine
 from cleave.pipeline.update.instantiate import Recipe
@@ -205,7 +205,7 @@ def derivation(graph, ir=None, cls=None, **kw):
     memo, no store)."""
     ir = lowered(graph) if ir is None else ir
     ob = the_obstacle(ir, cls)
-    return engine.run(ir, ob, Recipe.of(graph), key=loop_key(ir, ob.full, ob.loops), **kw)
+    return engine.run(ir, ob, Recipe.of(graph), key=conflict_key(ir, ob.full, ob.loops), **kw)
 
 
 MHA = tuple(dict(H=32, SQ=4096, SKV=4096, D=64).items())  # demo/mha_prefill.py
@@ -218,7 +218,7 @@ def flash(graphs):
 
 
 @functools.lru_cache(maxsize=None)
-def mha_derivation(budgets=(4,)):
-    """The derivation of MHA prefill's flash form (``max_ops=11``) at ``budgets``."""
+def mha_derivation(max_budget=engine.MAX_BUDGET):
+    """The derivation of MHA prefill's flash form (``max_ops=11``)."""
     _, graphs = searched(attention, MHA, 11)
-    return derivation(flash(graphs), budgets=budgets)
+    return derivation(flash(graphs), max_budget=max_budget)

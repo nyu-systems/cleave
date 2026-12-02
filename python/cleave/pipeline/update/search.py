@@ -1,41 +1,55 @@
-"""Bounded bottom-up enumeration of update rules, tested exactly in the field.
+"""Bounded bottom-up enumeration of updates, tested exactly in the field.
 
-The loop the assembly builds updates an accumulator one way: ``acc *= F``, then the
-accumulator's own macro adds the tile (``update_rule.update_of``: ``a * F + r``). So what is
-searched is the factor ``F``, an expression (``cleave.ir.update_rule``) over
+A loop carries state. What each state becomes after an iteration is searched whole: an
+expression (``cleave.ir.update_rule``) over
 
-    leaves   the full-extent value before and after the iteration, ``m`` / ``m'``;
-    ops      + - * /  and the unary functions the flat graph applies between the
-             full-extent value and its accumulators (``UNARY``: exp, sqrt, rsqrt, silu).
-             No constant, no reduction, no matmul.
+    leaves   ``a``, the state before the iteration, and ``r``, what the tile gives (the
+             state's own op on the tile alone); for a state that reads the conflict's bigger
+             node also ``m`` / ``m'``, that node before and after the iteration;
+    ops      + - * /, the unary functions the flat graph applies between the bigger node
+             and the states under it (``UNARY``: exp, sqrt, rsqrt, silu), and the binary
+             form of the state's own reduction (``max`` for a max). No constant, no
+             reduction, no matmul.
 
-and a factor is a match when ``r + a * F`` equals the program's own new state, where ``a``
-is the accumulator's old value and ``r`` the tile's result. Every value is a field element
-(``field``, the first pass's fingerprint semantics) of the test data (``reference``): the
-program's states on prefixes of the looped dim, every row of every case. The enumeration
-runs on a SAMPLE of them -- ``ROWS_PER_CASE`` rows of every case, ``SAMPLE_COLS`` columns of
-a wide accumulator -- and a factor whose sampled update equals the target is CONFIRMED on
-every element; only a confirmed one is a match. Equality is exact: no tolerance anywhere.
+An update is a match when it equals the program's own new state. Every value is a field
+element (``field``, the first pass's fingerprint semantics) of the test data
+(``reference``): the program's states on prefixes of the looped dim, every row of every
+case. The enumeration runs on a SAMPLE of them -- ``ROWS_PER_CASE`` rows of every case,
+``SAMPLE_COLS`` columns of a wide state -- and an update whose sampled value equals the
+target is CONFIRMED on every element; only a confirmed one is a match. Equality is exact:
+no tolerance anywhere.
 
 Equality is per residue. Where a value is computed from a division by zero in a residue
 (``field.zero_bits``: the native convention stands in for the quotient), it tests nothing in
 that residue: an element is compared in the residues in which neither the program's test
-data (``excluded``) nor the update divides by zero, and an update that leaves an element the
-data tests compared in neither residue is no match (:func:`tested`, :func:`agrees`). So
-``exp(m) / exp(m')``, whose divisor is zero mod Q everywhere (``exp`` lives in P), is
-compared mod P, and ``m / (m - m)`` is no match.
+data (``excluded``) nor the update divides by zero (:func:`equal`). That alone would let an
+update excuse itself: one that divides by zero mod P on every element is compared mod Q
+only, where everything computed from an ``exp`` is 0 and so is it. A residue in which the
+target is 0 on every element says nothing about this state; the others are *live*
+(:func:`live_residues`), and an update must stay compared in a live residue on all but one
+in ``COVER`` of the elements the data tests in one (:func:`agrees`). A divisor that is zero
+by chance is zero on about one element in a hundred; one that is zero by construction (on
+every element, on the first iteration, wherever the bigger node did not move) on a
+quarter of them or more.
 
-A factor is a *row* value (the shape of the full-extent value): the repair multiplies every
-element of an accumulator's row by the row's factor.
+Values are *row* values (the shape of the bigger node: ``m``, ``m'``, a narrow state) or
+*wide* ones (a state with trailing dims); a row value broadcasts over a wide one, and only
+values of the target's shape are tested.
 
-Size = number of op nodes of the factor (the update has two more: ``a * F + r``). Level
-``k`` holds the values of every factor of size ``k``: unary on level ``k-1``, binary on
-levels ``a + b = k - 1`` (commutative ops form each unordered pair once). Every formed factor
-is tested BEFORE the merge, and every one that matches is collected: the search never stops
-at a match. Intermediates are merged by value (equal on every sampled element; the first
-expression wins).
+Size = number of op nodes. Level ``k`` holds the values of every expression of size ``k``:
+unary on level ``k-1``, binary on levels ``x + y = k - 1`` (commutative ops form each
+unordered pair once). Every formed expression is tested BEFORE the merge, and every one that
+matches is collected: the search never stops at a match. Intermediates are merged by value
+(a 64-bit hash of value and zero bits on the sample; the first expression wins), so a match
+is one spelling of its value. The last level is not kept; it is formed on ``PROBE`` sample
+elements first and only what equals the target there on the whole sample (the same
+matches, a fraction of the work).
 
-Deterministic: fixed leaf order (``m, m'``), op order, level order, sample.
+``family="rescale"`` enumerates the factors ``F`` over the leaves other than ``a`` and ``r``
+and tests ``a * F + r``: the spelling a loop can emit, which the merge above may have
+dropped for an equal one (``m * (a / m') + r``).
+
+Deterministic: fixed leaf order, op order, level order, sample, hash.
 """
 
 from __future__ import annotations
@@ -45,19 +59,21 @@ from dataclasses import dataclass, field as dfield
 
 import numpy as np
 
-from ...ir.update_rule import show, size, update_of
+from ...ir.update_rule import COMMUTATIVE, rescaled, show, size
 from . import field as F
 
 BINARY = ("add", "sub", "mul", "div")
-COMMUTATIVE = ("add", "mul")
-LEAF_ORDER = ("m", "m'")
 ROWS_PER_CASE = 6
 SAMPLE_COLS = 4
+PROBE = 4  # sample elements the last level is formed on first
+COVER = 8  # an update is compared in a live residue on all but 1/COVER of the elements
+_CHUNK = 1 << 21  # elements formed per numpy call
 
 PQ, P, Q = F.PQ, F.P, F.Q
 _EXP = F._EXP.numpy()
 _INV_P, _INV_Q = F._INV_P.numpy(), F._INV_Q.numpy()
 _SQRT_P, _SQRT_Q = F._SQRT_P.numpy(), F._SQRT_Q.numpy()
+_RANK, _UNRANK = F.RANK.numpy(), F.UNRANK.numpy()
 _ONE = F.scalar(1.0)
 
 
@@ -78,11 +94,16 @@ def _silu(x):
     return _EXP[q] * q * F._UNIT_P % PQ
 
 
+def _max(x, y):
+    return _UNRANK[np.maximum(_RANK[x % PQ], _RANK[y % PQ])]
+
+
 OPS = {
     "add": lambda x, y: (x + y) % PQ,
     "sub": lambda x, y: (x - y) % PQ,
     "mul": lambda x, y: (x * y) % PQ,
     "div": _div,
+    "max": _max,  # the max by its laws (``field.maximum``)
 }
 UNARY = {
     "exp": lambda x: _EXP[x % Q] * F._UNIT_P % PQ,
@@ -95,15 +116,20 @@ UNARY = {
 @dataclass
 class Result:
     hole: str
-    budget: int  # ops of the update ``a * F + r``
+    budget: int  # ops of the update
     unary: tuple
-    visited: int = 0  # factors formed and tested
-    kept: list = dfield(default_factory=list)  # distinct factor values kept per level
-    formed: list = dfield(default_factory=list)  # factors formed per level
-    sampled: int = 0  # factors whose update matched on the sample
-    matches: list = dfield(default_factory=list)  # confirmed factors, smallest first
+    binary: tuple
+    family: str = ""  # "" = whole updates; "rescale" = factors of ``a * F + r``
+    formed: list = dfield(default_factory=list)  # expressions formed per level (1..budget)
+    kept: list = dfield(default_factory=list)  # distinct values kept per level
+    sampled: int = 0  # expressions that matched the sample
+    matches: list = dfield(default_factory=list)  # confirmed updates, smallest first
     elements: tuple = (0, 0)  # (sampled, all) elements of the test data
     seconds: float = 0.0
+
+    @property
+    def visited(self) -> int:
+        return sum(self.formed)
 
 
 def evaluate(expr, env):
@@ -138,24 +164,44 @@ def evaluate_zeros(expr, env):
     return value, bits
 
 
-def tested(got, want, excluded, bits) -> np.ndarray:
+# ----------------------------------------------------------------------------- the test
+
+
+def live_residues(target, excluded) -> int:
+    """The residues in which ``target`` says something: bit 1 (P) / bit 2 (Q) where it is
+    not zero on every element the data tests there."""
+    target, excluded = np.asarray(target), np.asarray(excluded)
+    return (int((((target % P) != 0) & ((excluded & 1) == 0)).any())
+            | (int((((target % Q) != 0) & ((excluded & 2) == 0)).any()) << 1))
+
+
+def equal(got, want, excluded, bits) -> np.ndarray:
     """Per element: ``got`` equals ``want`` in every residue in which neither the data
-    (``excluded``) nor the update (``bits``) divides by zero (bit 1: P, bit 2: Q), and the
-    update leaves the element compared in a residue wherever the data does."""
+    (``excluded``) nor the update (``bits``) divides by zero (bit 1: P, bit 2: Q)."""
     skip = excluded | bits
     diff = (np.asarray(got) - np.asarray(want)) % PQ
-    equal = (((diff % P) == 0) | ((skip & 1) != 0)) & (((diff % Q) == 0) | ((skip & 2) != 0))
-    return equal & ((skip != 3) | (excluded == 3))
+    return (((diff % P) == 0) | ((skip & 1) != 0)) & (((diff % Q) == 0) | ((skip & 2) != 0))
+
+
+def uncovered(excluded, bits, live: int) -> np.ndarray:
+    """Per element: the data tests it in a live residue and the update, dividing by zero
+    there, is compared in none."""
+    return ((live & ~excluded) != 0) & ((live & ~(excluded | bits)) == 0)
 
 
 def agrees(update, leaves: dict, target, excluded) -> bool:
-    """Whether ``update`` gives ``target`` on every element of the test data, as
-    :func:`tested` compares them."""
+    """Whether ``update`` gives ``target`` on the test data: equal on every element
+    (:func:`equal`), and compared in a live residue on all but one in ``COVER`` of the
+    elements the data tests in one (module docstring)."""
     target = np.asarray(target)
+    live = live_residues(target, excluded)
     got, bits = evaluate_zeros(update, leaves)
     got = np.broadcast_to(got, target.shape)
     bits = np.broadcast_to(bits, target.shape)
-    return bool(tested(got, target, excluded, bits).all())
+    if not equal(got, target, excluded, bits).all():
+        return False
+    tested = int(((live & ~excluded) != 0).sum())
+    return tested > 0 and int(uncovered(excluded, bits, live).sum()) * COVER <= tested
 
 
 def sample(cases: int, rows: int, width: int):
@@ -167,14 +213,46 @@ def sample(cases: int, rows: int, width: int):
     return idx, cols
 
 
-def enumerate_factors(hole: str, leaves: dict, target: np.ndarray, *, cases: int,
-                      budget: int = 4, unary=("exp",), excluded=None) -> Result:
-    """Every factor ``F`` of at most ``budget - 2`` ops over ``m`` and ``m'`` whose update
-    ``r + a * F`` equals ``target`` on every element of the test data.
+# ----------------------------------------------------------------------- the enumeration
 
-    ``leaves``: int64 field blocks ``a`` and ``r`` ``(n, w)``, ``m`` and ``m'`` ``(n, 1)``, the
-    rows of ``cases`` cases stacked; ``target`` is ``(n, w)``; ``excluded`` ``(n, w)`` the
-    residues each element tests nothing in (module docstring; none by default).
+
+class _Pool:
+    """The kept expressions of one level and one shape (row or wide): their sample values
+    (int16), zero bits (int8) and how each was formed."""
+
+    def __init__(self, pid: int, level: int, wide: bool):
+        self.pid, self.level, self.wide = pid, level, wide
+        self.names = None  # level 0: the leaves
+        self._v, self._b, self._m = [], [], []
+        self.vals = self.bits = self.meta = None
+
+    def add(self, vals, bits, meta):
+        self._v.append(vals.astype(np.int16))
+        self._b.append(bits.astype(np.int8))
+        self._m.append(meta)
+
+    def close(self, shape):
+        self.vals = np.concatenate(self._v) if self._v else np.zeros((0,) + shape, np.int16)
+        self.bits = np.concatenate(self._b) if self._b else np.zeros((0,) + shape, np.int8)
+        self.meta = np.concatenate(self._m) if self._m else np.zeros((0, 5), np.int32)
+        self._v = self._b = self._m = None
+
+    @property
+    def count(self) -> int:
+        return self.vals.shape[0]
+
+
+def enumerate_updates(hole: str, leaves: dict, target: np.ndarray, *, cases: int,
+                      budget: int = 4, unary=(), binary=BINARY, excluded=None,
+                      family: str = "") -> Result:
+    """Every update of at most ``budget`` ops over ``leaves`` that equals ``target`` on the
+    test data (:func:`agrees`).
+
+    ``leaves``: int64 field blocks, the rows of ``cases`` cases stacked, ``(n, w)`` (wide)
+    or ``(n, 1)`` (row), in the order they are enumerated; ``target`` is ``(n, w)``;
+    ``excluded`` ``(n, w)`` the residues each element tests nothing in (none by default).
+    ``family="rescale"``: the factors over the leaves other than ``a`` and ``r``, at most
+    ``budget - 2`` ops, tested as ``a * F + r`` (the matches are those updates).
     """
     t0 = time.perf_counter()
     target = np.asarray(target, dtype=np.int64)
@@ -183,83 +261,264 @@ def enumerate_factors(hole: str, leaves: dict, target: np.ndarray, *, cases: int
                 else np.asarray(excluded, dtype=np.int64))
     rows, cols = sample(cases, n_all // cases, width)
     full = {k: np.asarray(v, dtype=np.int64) for k, v in leaves.items()}
-    a, r = full["a"][rows][:, cols], full["r"][rows][:, cols]
     goal, skip = target[rows][:, cols], excluded[rows][:, cols]
-    res = Result(hole, budget, tuple(unary), elements=(goal.size, target.size))
+    n, W = goal.shape
+    res = Result(hole, budget, tuple(unary), tuple(binary), family,
+                 elements=(goal.size, target.size))
+    live = live_residues(target, excluded)
+    tested_goal = int(((live & ~skip) != 0).sum())  # sample elements the data tests
 
-    def check(exprs_fn, vals, bits):
-        """Test factors ``vals`` ``(count, n, 1)`` (dividing by zero at ``bits``); record
-        every confirmed one."""
-        res.visited += vals.shape[0]
-        update = (r[None] + a[None] * vals) % PQ
-        hit = tested(update, goal[None], skip[None], bits).reshape(vals.shape[0], -1).all(axis=1)
-        for i in np.nonzero(hit)[0]:
-            expr = exprs_fn(int(i))
-            res.sampled += 1
-            if agrees(update_of(expr), full, target, excluded):
-                res.matches.append(expr)
+    def cut(name):
+        x = full[name][rows]
+        return x[:, cols] if x.shape[1] > 1 else x
 
-    seen = set()
-    level0 = np.stack([full[k][rows] for k in LEAF_ORDER])  # (2, n, 1)
-    groups = [(list(LEAF_ORDER), level0, np.zeros_like(level0))]
-    for v in level0:
-        seen.add(v.astype(np.int16).tobytes())
-    check(lambda i: LEAF_ORDER[i], level0, groups[0][2])
+    rescale = family == "rescale"
+    names = [k for k in full if not (rescale and k in ("a", "r"))]
+    ops_budget = budget - 2 if rescale else budget
+    if rescale:
+        a_s, r_s = cut("a"), cut("r")
+    if ops_budget < 0 or not tested_goal:
+        res.seconds = time.perf_counter() - t0
+        return res
+    opnames = list(unary) + list(binary)
+    opcode = {op: i for i, op in enumerate(opnames)}
+    pools = []
 
-    def keep(exprs, vals, zeros, exprs_fn, out, out_bits):
-        for i in range(out.shape[0]):
-            key = out[i].astype(np.int16).tobytes() + out_bits[i].astype(np.int8).tobytes()
-            if key not in seen:
-                seen.add(key)
-                exprs.append(exprs_fn(i))
-                vals.append(out[i])
-                zeros.append(out_bits[i])
+    def expr_of(pid: int, i: int):
+        pool = pools[pid]
+        if pool.level == 0:
+            return pool.names[i]
+        op, lp, li, rp, ri = (int(x) for x in pool.meta[i])
+        if rp < 0:
+            return (opnames[op], expr_of(lp, li))
+        return (opnames[op], expr_of(lp, li), expr_of(rp, ri))
 
-    ops_budget = budget - 2
-    empty = np.zeros((0,) + level0.shape[1:], dtype=np.int64)
+    def formed_expr(meta_row):
+        op, lp, li, rp, ri = (int(x) for x in meta_row)
+        if rp < 0:
+            return (opnames[op], expr_of(lp, li))
+        return (opnames[op], expr_of(lp, li), expr_of(rp, ri))
+
+    def confirm(expr):
+        """A sample match, tested on every element."""
+        res.sampled += 1
+        update = rescaled(expr) if rescale else expr
+        if agrees(update, full, target, excluded):
+            res.matches.append(update)
+
+    def as_update(vals, bits):
+        """The values a candidate block is tested as, or None (a shape that is not the
+        target's)."""
+        if rescale:
+            return (r_s[None] + a_s[None] * vals) % PQ, bits
+        if vals.shape[2] != W:
+            return None
+        return vals, bits
+
+    def hits(vals, bits) -> np.ndarray:
+        """Which candidates ``(c, n, w)`` match the sample."""
+        c = vals.shape[0]
+        made = as_update(vals, bits)
+        if made is None or not c:
+            return np.zeros(c, dtype=bool)
+        got, b = made
+        b = np.broadcast_to(b, got.shape)
+        ok = equal(got, goal[None], skip[None], b).reshape(c, -1).all(axis=1)
+        if ok.any():
+            miss = uncovered(skip[None], b[ok], live).reshape(int(ok.sum()), -1).sum(axis=1)
+            ok[np.nonzero(ok)[0][miss * COVER > tested_goal]] = False
+        return ok
+
+    # ---- merge keys: a 64-bit hash of (value, zero bits) on the sample, per shape
+    rng = np.random.default_rng(20261202)
+    weights = {False: [(rng.integers(0, 2 ** 62, (n, 1), dtype=np.int64) * 2 + 1).astype(np.uint64)
+                       for _ in range(2)],
+               True: [(rng.integers(0, 2 ** 62, (n, W), dtype=np.int64) * 2 + 1).astype(np.uint64)
+                      for _ in range(2)]}
+    seen = {False: set(), True: set()}
+
+    def keys(vals, bits, wide: bool) -> np.ndarray:
+        c = vals.shape[0]
+        wv, wb = weights[wide]
+        h = (vals.reshape(c, -1).astype(np.uint64) * wv.reshape(-1)).sum(axis=1)
+        h += (np.broadcast_to(bits, vals.shape).reshape(c, -1).astype(np.uint64)
+              * wb.reshape(-1)).sum(axis=1)
+        return h
+
+    def keep(pool, vals, bits, meta):
+        """Add the values of a block that no kept expression of this shape has."""
+        if not vals.shape[0]:
+            return
+        bits = np.broadcast_to(bits, vals.shape)
+        k = keys(vals, bits, pool.wide)
+        _, first = np.unique(k, return_index=True)
+        first.sort()
+        mine = seen[pool.wide]
+        fresh = [j for j, h in enumerate(k[first].tolist()) if h not in mine]
+        if not fresh:
+            return
+        sel = first[fresh]
+        mine.update(k[sel].tolist())
+        pool.add(vals[sel], bits[sel], meta[sel])
+
+    def meta_of(op, A, ii, B=None, jj=None):
+        m = np.empty((len(ii), 5), dtype=np.int32)
+        m[:, 0], m[:, 1], m[:, 2] = opcode[op], A.pid, ii
+        m[:, 3] = -1 if B is None else B.pid
+        m[:, 4] = 0 if B is None else jj
+        return m
+
+    def handle(new, last, wide, vals, bits, meta):
+        """A block of formed candidates: test, then (below the last level) merge."""
+        for i in np.nonzero(hits(vals, bits))[0]:
+            confirm(formed_expr(meta[i]))
+        if not last:
+            keep(new[wide], vals, bits, meta)
+
+    def new_level(level):
+        new = {}
+        for wide in ((False, True) if W > 1 else (False,)):
+            new[wide] = _Pool(len(pools), level, wide)
+            pools.append(new[wide])
+        return new
+
+    def close(new):
+        for wide, pool in new.items():
+            pool.close((n, W if wide else 1))
+
+    # ---- the probe: a few sample elements on rows where nothing is zero, spread out
+    probe = None
+    if not rescale:
+        good = (skip == 0).all(axis=1)
+        for name in names:
+            good &= (cut(name) != 0).all(axis=1)
+        pick = np.nonzero(good)[0]
+        pick = pick if len(pick) >= PROBE else np.arange(n)
+        er = pick[np.unique(np.linspace(0, len(pick) - 1, min(PROBE, len(pick))).round()
+                            .astype(int))]
+        ec = np.arange(len(er)) % W
+        probe = (er, ec, goal[er, ec], skip[er, ec])
+
+    def on_probe(x):
+        er, ec = probe[0], probe[1]
+        return x[:, er, ec if x.shape[2] > 1 else np.zeros_like(ec)].astype(np.int64)
+
+    def form_unary(new, last, op, A):
+        per = max(1, _CHUNK // (n * A.vals.shape[2]))
+        count = 0
+        for i0 in range(0, A.count, per):
+            va = A.vals[i0:i0 + per].astype(np.int64)
+            bits = A.bits[i0:i0 + per].astype(np.int64)
+            if op == "rsqrt":
+                bits = bits | _zero_bits(va)
+            count += va.shape[0]
+            handle(new, last, A.wide, UNARY[op](va), bits,
+                   meta_of(op, A, np.arange(i0, i0 + va.shape[0])))
+        return count
+
+    def form_binary(new, last, op, A, B, same):
+        if not A.count or not B.count:
+            return 0
+        wide = A.wide or B.wide
+        if last and probe is not None:
+            return form_last(op, A, B, same, wide)
+        w = W if wide else 1
+        per = max(1, _CHUNK // (B.count * n * w))
+        count = 0
+        for i0 in range(0, A.count, per):
+            i1 = min(A.count, i0 + per)
+            j0 = i0 if same else 0
+            va = A.vals[i0:i1].astype(np.int64)[:, None]
+            vb = B.vals[j0:].astype(np.int64)[None]
+            out = OPS[op](va, vb)
+            bits = A.bits[i0:i1].astype(np.int64)[:, None] | B.bits[j0:].astype(np.int64)[None]
+            if op == "div":
+                bits = bits | _zero_bits(vb)
+            ii = np.repeat(np.arange(i0, i1), B.count - j0)
+            jj = np.tile(np.arange(j0, B.count), i1 - i0)
+            out = out.reshape((-1,) + out.shape[2:])
+            bits = np.broadcast_to(bits, (i1 - i0, B.count - j0) + bits.shape[2:])
+            bits = bits.reshape((-1,) + bits.shape[2:])
+            if same:  # a commutative op on one pool: i <= j only
+                pick = ii <= jj
+                out, bits, ii, jj = out[pick], bits[pick], ii[pick], jj[pick]
+            count += out.shape[0]
+            handle(new, last, wide, out, bits, meta_of(op, A, ii, B, jj))
+        return count
+
+    def form_last(op, A, B, same, wide):
+        """The last level on the probe elements; what equals the target there on the whole
+        sample, and what matches the sample on every element."""
+        count = 0
+        if wide != (W > 1):  # not the target's shape: formed (and counted), never tested
+            total = A.count * B.count
+            return total - (A.count * (A.count - 1) // 2 if same else 0)
+        pa_all, pb_all = on_probe(A.vals), on_probe(B.vals)
+        ba_all, bb_all = on_probe(A.bits), on_probe(B.bits)
+        goal_p, skip_p = probe[2], probe[3]
+        per = max(1, _CHUNK // (B.count * len(goal_p)))
+        for i0 in range(0, A.count, per):
+            i1 = min(A.count, i0 + per)
+            j0 = i0 if same else 0
+            pa, pb = pa_all[i0:i1][:, None], pb_all[j0:][None]
+            bits = ba_all[i0:i1][:, None] | bb_all[j0:][None]
+            if op == "div":
+                bits = bits | _zero_bits(pb)
+            ok = equal(OPS[op](pa, pb), goal_p[None, None], skip_p[None, None], bits).all(axis=2)
+            ii, jj = np.nonzero(ok)
+            ii, jj = ii + i0, jj + j0
+            pairs = (i1 - i0) * (B.count - j0)
+            if same:
+                pairs -= (i1 - i0) * (i1 - i0 - 1) // 2
+                pick = ii <= jj
+                ii, jj = ii[pick], jj[pick]
+            count += pairs
+            if not len(ii):
+                continue
+            va, vb = A.vals[ii].astype(np.int64), B.vals[jj].astype(np.int64)
+            fb = A.bits[ii].astype(np.int64) | B.bits[jj].astype(np.int64)
+            if op == "div":
+                fb = fb | _zero_bits(vb)
+            for s in np.nonzero(hits(OPS[op](va, vb), fb))[0]:
+                confirm((op, expr_of(A.pid, int(ii[s])), expr_of(B.pid, int(jj[s]))))
+        return count
+
+    # ---- level 0: the leaves (tested like any other expression)
+    levels = [new_level(0)]
+    for wide, pool in levels[0].items():
+        mine = [k for k in names if (full[k].shape[1] > 1) == wide]
+        pool.names = mine
+        if not mine:
+            continue
+        vals = np.stack([cut(k) for k in mine])
+        bits = np.zeros_like(vals)
+        for i in np.nonzero(hits(vals, bits))[0]:
+            confirm(mine[int(i)])
+        seen[wide].update(keys(vals, bits, wide).tolist())
+        pool.add(vals, bits, np.zeros((len(mine), 5), np.int32))
+    close(levels[0])
+
     for k in range(1, ops_budget + 1):
-        exprs, vals, zeros, formed = [], [], [], 0
         last = k == ops_budget
-        prev_exprs, prev_vals, prev_bits = groups[k - 1]
-        for op in unary:  # unary on level k-1
-            if not prev_exprs:
-                break
-            out = UNARY[op](prev_vals)
-            out_bits = prev_bits | _zero_bits(prev_vals) if op == "rsqrt" else prev_bits
-            fn = lambda i, op=op, e=prev_exprs: (op, e[i])  # noqa: E731
-            formed += out.shape[0]
-            check(fn, out, out_bits)
-            if not last:
-                keep(exprs, vals, zeros, fn, out, out_bits)
+        new = new_level(k)
+        formed = 0
+        for A in levels[k - 1].values():  # unary on level k - 1
+            for op in unary:
+                if A.count:
+                    formed += form_unary(new, last, op, A)
         for x in range(0, k):  # binary: sizes x + y = k - 1
             y = k - 1 - x
-            ea, va, za = groups[x]
-            eb, vb, zb = groups[y]
-            if not ea or not eb:
-                continue
-            for op in BINARY:
-                if op in COMMUTATIVE and x > y:
-                    continue  # the unordered pair of levels once
-                out = OPS[op](va[:, None], vb[None])  # (ca, cb, n, 1)
-                out_bits = za[:, None] | zb[None]
-                if op == "div":
-                    out_bits = out_bits | _zero_bits(vb[None])
-                ca, cb = out.shape[:2]
-                if op in COMMUTATIVE and x == y:  # i <= j only
-                    ii, jj = np.nonzero(np.arange(ca)[:, None] <= np.arange(cb)[None, :])
-                else:
-                    ii, jj = np.divmod(np.arange(ca * cb), cb)
-                block, block_bits = out[ii, jj], np.broadcast_to(out_bits, out.shape)[ii, jj]
-                fn = lambda i, op=op, ea=ea, eb=eb, ii=ii, jj=jj: (  # noqa: E731
-                    op, ea[int(ii[i])], eb[int(jj[i])])
-                formed += block.shape[0]
-                check(fn, block, block_bits)
-                if not last:
-                    keep(exprs, vals, zeros, fn, block, block_bits)
-        groups.append((exprs, np.stack(vals) if vals else empty,
-                       np.stack(zeros) if zeros else empty))
+            for A in levels[x].values():
+                for B in levels[y].values():
+                    for op in binary:
+                        comm = op in COMMUTATIVE
+                        if comm and (x, A.wide) > (y, B.wide):
+                            continue  # the unordered pair of pools once
+                        formed += form_binary(new, last, op, A, B, comm and A is B)
+        close(new)
+        levels.append(new)
         res.formed.append(formed)
-        res.kept.append(len(exprs))
+        res.kept.append(sum(p.count for p in new.values()))
     res.seconds = time.perf_counter() - t0
     res.matches.sort(key=lambda m: (size(m), show(m)))
     return res

@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import time
 
-from ...ir.update_rule import loop_key
+from ...ir.update_rule import conflict_key
 
 # loop_key -> Derivation (a rule), and (loop_key, Recipe.key) -> Derivation (a refusal)
 _DERIVED: dict = {}
@@ -50,7 +50,7 @@ def derive(flat_graph, obstacle, recipe):
 
     t0 = time.perf_counter()
     try:
-        key = loop_key(flat_graph, obstacle.full, tuple(obstacle.loops))
+        key = conflict_key(flat_graph, obstacle.full, tuple(obstacle.loops))
         if key in _DERIVED:
             return _DERIVED[key]
         mine = recipe.key

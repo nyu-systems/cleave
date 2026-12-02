@@ -39,7 +39,7 @@ from ..ir.graph import AccumEdge, ComputeOpNode, Graph, Iterator
 from ..ir.graph_utils import edit_graph, graph_tiers, tmap_by_name
 from ..ir.ops import Copy, Exp, Matmul, wire_input
 from ..ir.rolling import STAT_DTYPE, build_expression, check_expression
-from ..ir.update_rule import Obstacle, Streaming, loop_key
+from ..ir.update_rule import Conflict as Obstacle, Repair as Streaming, conflict_key as loop_key
 
 __all__ = [
     "FOREIGN_RECORD", "Obstacle", "Site", "Streaming", "StreamingRefused", "assemble",
@@ -295,7 +295,7 @@ def _locate(tier, owner, full, record, flat_graph=None):
     rows = _squeezed(tmaps[full.name].tile_size)
     if not rows:
         raise _refused(full, f"its tile {tuple(tmaps[full.name].tile_size)} holds a single row")
-    rules = dict(record.rules)
+    rules = record.factors()
     under = [n for n in tier.accum_nodes if n is not full and _descends(n, full, tier)]
     missing = sorted(set(rules) - {n.name for n in under})
     if missing:
@@ -329,7 +329,9 @@ def _locate(tier, owner, full, record, flat_graph=None):
             if outside:
                 raise _refused(full, f"{node.name}, computed from it per iteration, is read "
                                      f"by {outside} outside {where}")
-    for _, factor in record.rules:  # every repair has tile ops
+    for factor in rules.values():  # every repair has tile ops
+        if factor is None:
+            continue
         try:
             check_expression(factor, stem=full.name)
         except ValueError as e:
@@ -386,7 +388,7 @@ def _carry(tier, owner, full, record, site, taken):
     factors = {
         name: build_expression(expr, {"m": lag, "m'": full}, made, stem=full.name, rows=rows,
                                n_batch_dims=nb, exp_cls=Exp if exp is None else type(exp))
-        for name, expr in record.rules
+        for name, expr in record.factors().items() if expr is not None
     }
     new_nodes = [lag] + list(made.values())
     clash = sorted({n.name for n in new_nodes} & taken)
@@ -402,7 +404,8 @@ def _carry(tier, owner, full, record, site, taken):
     tier.lag_nodes.append(lag)
     accs = [acc for acc in tier.accum_nodes if acc.name in site.repaired]
     for acc in accs:
-        tier.accum_scale[acc] = factors[acc.name]
+        if acc.name in factors:
+            tier.accum_scale[acc] = factors[acc.name]
     if exp is not None and _weighted_slices(tier, exp, accs):
         tier.loop_kind = "serial"
     full.streaming, full.streamed = None, site  # served on this (tiled) copy

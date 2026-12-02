@@ -1,18 +1,19 @@
-"""Searched update rules: the plain data the scheduler, the engine and the assembly share.
+"""Searched update rules: the plain data the scheduler, the engine and the repair share.
 
-A reduction that wants to loop over a dim can sit under a value that needs the whole dim --
-a reduction over that dim that feeds back into the loop (a row max, a row sum). Such a pair
-is an :class:`Obstacle`, a reduction conflict. Where an update rule was found for every
-reduction that loops under the full-extent value (``cleave.pipeline.update``), the
-full-extent node of the flat graph carries a :class:`Streaming` record, and the loop is
-built with the value carried across its iterations (``cleave.schedule.streaming``).
+A tiling that loops over a dim can hold a value whose tile is the whole dim -- a reduction
+over that dim whose finished value the loop reads (a row max, a row sum). The tile maps of
+such a tiling disagree: that is a :class:`Conflict`, the node with the bigger tile and the
+reductions that loop under it. Where an update was found for every state of that loop
+(``cleave.pipeline.update``), the tiling carries a :class:`Repair`, and the loop is built
+with its state explicit (``cleave.schedule.repair``).
 
 Everything here is data, hashing and expression helpers; nothing above ``ir`` is imported.
 
-An *expression* is a nested tuple: a leaf ``"a"`` (the accumulator before the iteration),
-``"m"`` / ``"m'"`` (the full-extent value before / after it), ``"r"`` (what the tile
-computation adds, computed with ``m'``); ``(unary, e)``; or ``(op, e1, e2)`` with ``op`` in
-``add sub mul div``. Constants never occur.
+An *expression* is a nested tuple over leaves: ``"a"`` (a state before the iteration),
+``"r"`` (what the tile gives: the state's own op on the tile alone, computed with the new
+value of what it reads), and for a state that reads the conflict's bigger node ``"m"`` /
+``"m'"`` (that node before / after the iteration); ``(unary, e)``; or ``(op, e1, e2)`` with
+``op`` in ``add sub mul div max``. Constants never occur.
 """
 
 from __future__ import annotations
@@ -25,47 +26,55 @@ from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
-class Obstacle:
-    """One reduction conflict: a full-extent value and the reductions that want to loop
-    under it.
+class Conflict:
+    """One conflict of a tiling's tile maps: a node whose tile holds a dim whole and the
+    reductions that loop over that dim under it.
 
-    It is also the carried-state proposal: the state of the loop is ``loops`` (the
-    accumulators) plus ``full``. Nothing else is state.
+    It is also the state of the loop: ``full`` and ``loops``. Nothing else is state.
     """
 
-    full: str  # name of the full-extent reduction (the conflict's ancestor)
-    loops: tuple  # names of the reductions that want to loop under it, in graph order
+    full: str  # name of the node with the bigger tile (it holds the dim at its full extent)
+    loops: tuple  # names of the reductions that loop under it, in graph order
 
 
 @dataclass(frozen=True)
-class Streaming:
-    """Plain-data record on the full-extent node of a flat graph (``node.streaming``).
+class Repair:
+    """What makes a conflicting tiling a loop: one update per state, found by the search.
 
-    ``rules``: ``((accumulator name, factor expression), ...)`` in ``loops`` order. A factor
-    is an expression over ``"m"`` and ``"m'"`` only, ``("exp", ("sub", "m", "m'"))``: the
-    accumulator is multiplied by it, in place, right before its own macro accumulates the
-    tile (the update is ``update_of(factor)``). ``key`` is ``loop_key`` of the graph the
-    rules were derived for; a record is honoured only on a graph with that key.
+    ``updates``: ``((state name, update expression), ...)``, ``full`` first, then ``loops``
+    in order. ``full``'s update reads ``a`` and ``r`` only; a loop's may also read ``m`` and
+    ``m'``. ``key`` is ``conflict_key`` of the graph the updates were found for; a repair
+    is used only on a graph with that key.
     """
 
+    full: str
     loops: tuple
-    rules: tuple
+    updates: tuple
     key: str
+
+    def update(self, state: str):
+        return dict(self.updates)[state]
+
+    def factors(self) -> dict:
+        """``{loop: factor or None}``: the in-place rescale of each loop's update
+        (:func:`factor_of`; None for one that only accumulates)."""
+        return {name: factor_of(self.update(name)) for name in self.loops}
 
 
 # ---------------------------------------------------------------------------- expressions
 
 BINARY = {"add": "+", "sub": "-", "mul": "*", "div": "/"}
+COMMUTATIVE = ("add", "mul", "max")
 
 
 def show(expr) -> str:
-    """``expr`` as text, fully parenthesized: ``(r + (a * exp((m - m'))))``."""
+    """``expr`` as text, fully parenthesized: ``(r + (a * exp((m - m'))))``, ``max(a, r)``."""
     if isinstance(expr, str):
         return expr
     op, *args = expr
     if op in BINARY:
         return f"({show(args[0])} {BINARY[op]} {show(args[1])})"
-    return f"{op}({show(args[0])})"
+    return f"{op}({', '.join(show(a) for a in args)})"
 
 
 def size(expr) -> int:
@@ -97,14 +106,30 @@ def uses(expr, leaf: str) -> bool:
     return expr == leaf if isinstance(expr, str) else any(uses(x, leaf) for x in expr[1:])
 
 
-def repair_of(update):
-    """The factor ``F`` of an update of the form "repair, then accumulate" that the
-    assembly can emit, or None.
+# What a loop can emit in place. A state's buffer is folded by its own op (the reduction's
+# macro without a clear), optionally after one in-place multiplication:
+#
+#   accumulate   op(a, r)     the state's own op on its old value and the tile
+#   rescale      a * F + r    ``F`` over ``m`` and ``m'`` only: ``acc *= F``, then the
+#                             accumulator's own macro adds the tile
+
+
+def accumulates(update, op: str) -> bool:
+    """Whether ``update`` is ``op(a, r)`` (up to the order of the operands of a commutative
+    ``op``): the state's own op folds the tile into it, nothing else."""
+    if isinstance(update, str) or update[0] != op or len(update) != 3:
+        return False
+    return (update[1], update[2]) == ("a", "r") or (
+        op in COMMUTATIVE and (update[1], update[2]) == ("r", "a"))
+
+
+def factor_of(update):
+    """The factor ``F`` of an update of the form "rescale, then accumulate", or None.
 
     ``update`` is ``("add", "r", ("mul", "a", F))`` up to the order of the operands of
     ``add`` and ``mul``, and ``F`` uses neither ``"a"`` nor ``"r"``. Anything else has no
-    factor: the loop-carried mechanism multiplies an accumulator in place and then lets its
-    own macro add the tile, nothing more.
+    factor: the loop multiplies an accumulator in place and then lets its own macro add
+    the tile, nothing more.
     """
     if isinstance(update, str) or update[0] != "add":
         return None
@@ -118,14 +143,14 @@ def repair_of(update):
     return factor
 
 
-def update_of(factor):
-    """The canonical update of a factor: ``a * factor + r``."""
+def rescaled(factor):
+    """The update that rescales by ``factor`` and then accumulates: ``a * factor + r``."""
     return ("add", "r", ("mul", "a", factor))
 
 
 # ------------------------------------------------------------------------------- identity
 #
-# What makes two flat graphs the same loop structure. A rule holds for every shape and
+# What makes two flat graphs the same loop structure. An update holds for every shape and
 # every tile of a loop structure, so the key has no extents and no tiling in it.
 #
 # Every attribute of a class lowering can emit (``lower.convert._RULES``) that says what a
@@ -152,7 +177,7 @@ EXTENTS = (
     # storage / layout
     "dtype", "resolve_operand_layout", "warp_policy", "stored_axis",
 )
-KEY_VERSION = 1
+KEY_VERSION = 2
 
 
 def _dtype_of(node) -> str:
@@ -184,10 +209,10 @@ def signature(graph, dtypes: bool) -> list:
     return rows
 
 
-def loop_key(flat_graph, full: str, loops: tuple) -> str:
-    """The identity of one loop structure: the flat graph (``signature`` with dtypes), the
-    full-extent node and the reductions that loop under it. A ``Streaming`` record is
-    derived for, cached by and honoured on exactly this."""
+def conflict_key(flat_graph, full: str, loops: tuple) -> str:
+    """The identity of one conflict, whatever the tiling that shows it: the flat graph
+    (``signature`` with dtypes), the node with the bigger tile and the reductions that loop
+    under it. A ``Repair`` is found for, cached by and used on exactly this."""
     payload = [signature(flat_graph, dtypes=True), full, list(loops), KEY_VERSION]
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode()).hexdigest()
