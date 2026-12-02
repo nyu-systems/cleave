@@ -13,7 +13,9 @@ reduction of the graph it schedules.
 :func:`assemble`, called at the tail of ``apply_tiling`` on the loop it always built, writes
 the state of that loop out (``Graph.feedback``): the reduction and each reduction under it
 get ``X_prev`` (starting at the class's ``carry_init`` or zero), the nodes of the update
-the second pass found, and ``X_new``. Nothing is scheduled again. A tiling the loop cannot
+the second pass found, and ``X_new``. A value the flat graph adds a constant to before
+anything else reads it (``update_rule.Offset``) starts at that constant, and the node that
+added it leaves the loop. Nothing is scheduled again. A tiling the loop cannot
 carry the value in is dropped (``RepairRefused``). :func:`fuse_loop_state`, called by
 ``schedule_kernel`` before code generation, folds each state into the buffer of its own
 reduction (``GraphNode.carry``, ``Graph.lag_nodes``, ``Graph.accum_scale``).
@@ -31,7 +33,7 @@ from ..ir.graph import AccumEdge, ComputeOpNode, Graph, Iterator, StatePrev
 from ..ir.graph_utils import edit_graph, graph_tiers, tmap_by_name
 from ..ir.ops import Add, Copy, Exp, Matmul, Max, Mul, wire_input
 from ..ir.rolling import STAT_DTYPE, build_expression, check_expression
-from ..ir.update_rule import accumulates, conflict_key, show
+from ..ir.update_rule import accumulates, conflict_key, offset_of, show
 
 __all__ = ["FOREIGN_REPAIR", "RepairRefused", "Site", "assemble", "carry_early",
            "fuse_loop_state", "sites"]
@@ -343,10 +345,11 @@ def _swap_accumulator(tier, owner, old, new) -> None:
             edge.accum_node = new
 
 
-def _write_state(tier, owner, full, record, site, taken):
+def _write_state(tier, owner, full, record, site, taken, flat_graph):
     """Make the state of the loop over ``full``'s dim explicit: ``full`` and every
     accumulator of ``site`` get their ``X_prev`` and ``X_new`` and the nodes of their update
-    (``record``) in between. Only called inside ``edit_graph``."""
+    (``record``) in between. ``flat_graph`` is the graph the tiling is of. Only called
+    inside ``edit_graph``."""
     tmaps = tmap_by_name(tier)
     rows = tuple(int(s) for s in full.get_shape())
     nb = full.n_batch_dims
@@ -377,13 +380,25 @@ def _write_state(tier, owner, full, record, site, taken):
 
     # ---- the full-extent value: read inside the loop as its new value
     readers = [e for e in list(full.outputs) if _is(e.dst_node, tier.nodes)]
-    prev = StatePrev(f"{full.name}_prev", rows, STAT_DTYPE, init=type(full).carry_init)
+    offset = offset_of(flat_graph, full.name)
+    prev = StatePrev(f"{full.name}_prev", rows, STAT_DTYPE,
+                     init=type(full).carry_init if offset is None else offset.value())
     new = fold(full, prev, f"{full.name}_new", rows, STAT_DTYPE, nb)
     wire_input(full, new, 1)
     for edge in readers:
         wire_input(new, edge.dst_node, edge.dst_id)
     place(prev, full)
     place(new, full)
+    if offset is not None:
+        # The value starts at the constant: what read the node that added it reads what
+        # that node read, and the node is gone.
+        adder = next(n for n in tier.nodes if n.name == offset.adder)
+        source = adder.inputs[0]
+        for edge in list(adder.outputs):
+            wire_input(source.src_node, edge.dst_node, edge.dst_id, source.src_id)
+        source.src_node._out_edges.remove(source)
+        del tier.tmap[adder]
+        tier.nodes.remove(adder)
     made = {}
     built = {
         name: build_expression(expr, {"m": prev, "m'": new}, made, stem=full.name, rows=rows,
@@ -570,7 +585,7 @@ def assemble(tiled: Graph, flat_graph=None) -> Graph:
     taken = {n.name for tier, _ in graph_tiers(tiled) for n in tier.nodes}
     with edit_graph(tiled):
         for tier, owner, full, site in plan:
-            _write_state(tier, owner, full, full.repair, site, taken)
+            _write_state(tier, owner, full, full.repair, site, taken, flat_graph)
     return tiled
 
 

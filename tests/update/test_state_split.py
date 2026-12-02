@@ -31,6 +31,7 @@ from cleave.runtime.validate import compare_outputs
 from tests._tolerances import tolerance_for
 
 from ._attention import FACTOR, attention, flash
+from ._programs import derivation, identity, lowered, rms_normalized
 
 SHAPES = dict(H=4, SQ=8, SKV=256, D=16)
 
@@ -153,3 +154,13 @@ def test_search_combine_refuses_a_factor_it_cannot_broadcast():
     backwards = tuple((acc, ("exp", ("sub", "m'", "m"))) for acc in record.loops)
     with pytest.raises(SplitRefused, match="on the left of 'sub' has no tile op"):
         combine_graph(ir, full, backwards, 4, split_pos=1, out_dtype=graph.dtype)
+
+
+def test_combine_refuses_a_value_a_loop_carries_with_a_constant():
+    """The repair of an RMS norm with its eps reads the sum of squares with ``C * eps`` in
+    it (``update_rule.Offset``); the partials would return it without. No pair is built."""
+    graph = identity(rms_normalized, dict(R=64, C=256, D=64))
+    ir = lowered(graph)
+    record = derivation(graph, ir).record()
+    with pytest.raises(SplitRefused, match=f"a loop carries {record.full} with the constant"):
+        combine_graph(ir, record.full, rules_of(record), 4, split_pos=1, out_dtype=graph.dtype)

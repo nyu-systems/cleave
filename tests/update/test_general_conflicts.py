@@ -18,6 +18,12 @@ it, in searching the updates of its loop or in building the loop. Here it is a s
   ``a * sqrt(m / m') + r``. Its test data divides by zero in the field now and then (a
   running sum of squares that is zero in a residue): those elements are skipped in that
   residue, and the rule is found whatever the draw;
+* ``x * rsqrt(mean(x * x) + eps) @ v``: an RMS norm with its eps. The sum of squares is read
+  through ``/ C`` and ``+ eps`` only, so the loop carries it with ``C * eps`` in it
+  (``update_rule.Offset``): it starts there, the node that added the eps is not in the
+  loop, and the update is ``a * (rsqrt(m') / rsqrt(m)) + r`` on the value as carried.
+  Without the eps the sum starts at zero and that update divides by the rsqrt of it on the
+  first iteration: no rule;
 * ``exp(y - mean(y))``: no rule. On a prefix of ``n`` elements the mean is the sum over
   ``n``, which no update over the value before and after the step gives.
 
@@ -32,16 +38,17 @@ import pytest
 pytest.importorskip("torch")
 
 from cleave.ir.graph_utils import graph_tiers
-from cleave.ir.ops import ReduceSum
-from cleave.ir.update_rule import conflict_key, rescaled, show
+from cleave.ir.ops import Add, ReduceSum
+from cleave.ir.update_rule import conflict_key, offset_of, rescaled, show
 from cleave.pipeline import plans
-from cleave.pipeline.update import engine
+from cleave.pipeline.update import engine, field
 from cleave.schedule.repair import sites
 from cleave.schedule.tiling import schedule_kernel
 
 from ._attention import FACTOR
-from ._programs import (conflicts, derivation, identity, l2_normalized, lowered, mean_shifted,
-                        searched, sum_normalized, sum_shifted, the_conflict)
+from ._programs import (EPS, conflicts, derivation, identity, l2_normalized, lowered,
+                        mean_shifted, rms_normalized, rms_normalized_exact, searched,
+                        sum_normalized, sum_shifted, the_conflict)
 
 ROWS = tuple(dict(R=64, C=256, D=64).items())
 SUM = ("add", "a", "r")  # a sum folds its tile in by its own op
@@ -156,6 +163,63 @@ def test_a_norm_in_front_of_its_contraction_is_repaired_by_the_ratio_of_its_norm
     cases, _ = engine.reference_data(d.flat)
     *_, excluded = engine.hole_blocks(cases, d.full, acc)
     assert excluded.any() and not (excluded == 3).all()
+
+
+def test_a_norm_with_an_eps_is_carried_with_the_eps_in_its_sum():
+    """The value matmul loops under the sum of squares it is normalized by, read through
+    ``/ C`` and ``+ eps``. The loop carries that sum with ``C * eps`` in it: every case of
+    the first iteration starts there, none of them divides by zero, and the update is the
+    ratio of the norms of the value as carried."""
+    graph = identity(rms_normalized, dict(R=64, C=256, D=64))
+    ir = lowered(graph)
+    d = derivation(graph, ir)
+    assert not d.refused, d.refused
+    (acc,) = d.loops
+    assert show(d.chosen[acc]) == "(r + (a * (rsqrt(m') / rsqrt(m))))"
+    assert show(d.chosen[d.full]) == "(a + r)"
+    assert d.offset == offset_of(ir, d.full)
+    assert type(next(n for n in ir.nodes if n.name == d.offset.adder)) is Add
+    assert d.offset.scales == (("div", 256.0),)
+    assert d.offset.value() == pytest.approx(256 * EPS, rel=1e-6)
+    assert f"it starts at {d.offset.value():g}" in engine.report(d)
+    start = int(d.offset.value(field.scalar, field.mul, field.div))
+    cases, _ = engine.reference_data(d.flat)
+    first = [c for c in cases if c.prefix == 0]
+    assert start and first and all(bool((c.old[d.full] == start).all()) for c in first)
+    assert not any(bool(c.zeros["tile"][acc].any()) for c in first)
+
+
+def test_a_norm_without_an_eps_has_no_rule():
+    """The same program without the eps: the sum of squares starts at zero, nothing is
+    carried with it, and no update reproduces the first iteration."""
+    graph = identity(rms_normalized_exact, dict(R=64, C=256, D=64))
+    ir = lowered(graph)
+    d = derivation(graph, ir)
+    assert d.offset is None and offset_of(ir, d.full) is None
+    assert d.refused == NO_UPDATE.format(d.loops[0])
+
+
+def test_the_loop_of_a_norm_with_an_eps_starts_at_it_and_does_not_add_it_again():
+    """At 4096 columns every tiling loops under the sum of squares. Each is built with the
+    sum's buffer starting at ``C * eps`` and without the node that added the eps: what read
+    it reads the mean of the carried sum."""
+    (ir,) = plans.lower(identity(rms_normalized, dict(R=64, C=4096, D=64)))
+    kept, reasons = tilings(ir)
+    assert kept and not reasons
+    full = the_conflict(ir).full
+    offset = offset_of(ir, full)
+    assert offset.value() == pytest.approx(4096 * EPS, rel=1e-6)
+    adder = next(n for n in ir.nodes if n.name == offset.adder)
+    mean, reader = adder.inputs[0].src_node.name, adder.outputs[0].dst_node.name
+    for cand in kept:
+        tiled = schedule_kernel(cand)
+        (site,) = sites(tiled)
+        assert site.full == full
+        tier = next(t for t, o in graph_tiers(tiled) if o is not None and o.name == site.tier)
+        by_name = {n.name: n for n in tier.nodes}
+        assert by_name[full].accum_init == offset.value()
+        assert offset.adder not in {n.name for t, _ in graph_tiers(tiled) for n in t.nodes}
+        assert by_name[reader].inputs[0].src_node is by_name[mean]
 
 
 def test_a_mean_shift_has_no_rule():

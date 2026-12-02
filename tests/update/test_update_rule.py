@@ -1,6 +1,7 @@
 """``cleave.ir.update_rule`` and the small pieces the searched path stands on (CPU only):
 expressions, the identity of a conflict, ``build_expression``, ``values(given=)``,
-``op_index``, a reduction's two class attributes that say how its buffer is folded.
+``op_index``, a reduction's two class attributes that say how its buffer is folded, the
+constant a loop carries a sum with (``Offset``).
 """
 
 import pytest
@@ -19,6 +20,7 @@ from cleave.ir.update_rule import (
     accumulates,
     conflict_key,
     factor_of,
+    offset_of,
     rescaled,
     show,
     signature,
@@ -26,6 +28,7 @@ from cleave.ir.update_rule import (
     subterms,
     uses,
 )
+from cleave.pipeline.update import field
 from cleave.runtime.reference import execute, make_inputs, placeholder_order, values
 
 from ._attention import FACTOR, flash_by_hand, lowered, node_of
@@ -418,3 +421,81 @@ def test_every_lowered_node_knows_the_op_it_was_lowered_from(fn, shapes):
         assert not [n for n in ir.nodes if type(n).__name__ == "Sqrt"]
     # it survives a clone, like every other attribute of a node
     assert [n.op_index for n in ir.clone().nodes] == [n.op_index for n in ir.nodes]
+
+
+# ---------------------------------------------------------------------------------- offset
+
+
+def _sum_sq(x):
+    return cl.sum(x * x, -1, keepdim=True)
+
+
+def mean_and_eps(x: cl.Tensor["M", "K"], w: cl.Tensor["K", "N"]):
+    return (x * cl.rsqrt(_sum_sq(x) / 64.0 + 0.5)) @ w
+
+
+def scaled_and_eps(x: cl.Tensor["M", "K"], w: cl.Tensor["K", "N"]):
+    return (x * cl.rsqrt(_sum_sq(x) * 2.0 / 8.0 + 0.5)) @ w
+
+
+def eps_alone(x: cl.Tensor["M", "K"], w: cl.Tensor["K", "N"]):
+    return (x * cl.rsqrt(_sum_sq(x) + 0.5)) @ w
+
+
+def no_constant(x: cl.Tensor["M", "K"], w: cl.Tensor["K", "N"]):
+    return (x * cl.rsqrt(_sum_sq(x) / 64.0)) @ w
+
+
+def read_twice(x: cl.Tensor["M", "K"], w: cl.Tensor["K", "N"]):
+    s = _sum_sq(x)
+    return (x * cl.rsqrt(s + 0.5) * cl.rsqrt(s)) @ w
+
+
+def constant_on_the_left(x: cl.Tensor["M", "K"], w: cl.Tensor["K", "N"]):
+    return (x * cl.rsqrt(2.0 / _sum_sq(x) + 0.5)) @ w
+
+
+def added_on_the_way_out(x: cl.Tensor["M", "K"]):
+    return _sum_sq(x) / 64.0 + 0.5
+
+
+def a_max_and_a_constant(x: cl.Tensor["M", "K"], w: cl.Tensor["K", "N"]):
+    return cl.exp(x - (cl.max(x, -1, keepdim=True) + 0.5)) @ w
+
+
+@pytest.mark.parametrize("fn, scales, value", [
+    (mean_and_eps, (("div", 64.0),), 32.0),
+    (scaled_and_eps, (("mul", 2.0), ("div", 8.0)), 2.0),
+    (eps_alone, (), 0.5),
+], ids=["mean", "two scales", "none"])
+def test_a_constant_added_to_a_sum_behind_scales_is_its_offset(fn, scales, value):
+    """``(m * s1 / s2) + c`` is ``(m + offset) * s1 / s2``: the offset is ``c`` in the units
+    of ``m``, the same whatever the arithmetic it is taken in."""
+    ir = lowered(fn, dict(M=16, K=64, N=32))
+    offset = offset_of(ir, node_of(ir, ReduceSum).name)
+    adder = next(n for n in ir.nodes if n.name == offset.adder)
+    assert type(adder) is ops.Add and adder.const == offset.const == 0.5
+    assert offset.scales == scales and offset.value() == value
+    m = torch.tensor([0.0, 3.0, 40.0])
+    by_the_graph = m
+    for op, k in scales:
+        by_the_graph = by_the_graph * k if op == "mul" else by_the_graph / k
+    assert torch.equal(offset.scaled(m + offset.value()), by_the_graph + 0.5)
+    in_the_field = offset.value(field.scalar, field.mul, field.div)
+    spelled = field.scalar(0.5)
+    for op, k in reversed(scales):
+        spelled = (field.div if op == "mul" else field.mul)(spelled, field.scalar(k))
+    assert int(in_the_field) == int(spelled) != 0
+
+
+@pytest.mark.parametrize("fn, cls", [
+    (no_constant, ReduceSum), (read_twice, ReduceSum), (constant_on_the_left, ReduceSum),
+    (added_on_the_way_out, ReduceSum), (a_max_and_a_constant, ReduceMax),
+], ids=["no constant", "read twice", "constant on the left", "another dtype", "a max"])
+def test_a_value_has_no_offset_where_it_is_not_all_that_reads_it(fn, cls):
+    """No constant is added; something else reads the value too; the value is divided INTO
+    a constant on the way; the constant is added in another dtype (on the way out of the
+    program); the value does not add its tiles."""
+    shapes = dict(M=16, K=64) if fn is added_on_the_way_out else dict(M=16, K=64, N=32)
+    ir = lowered(fn, shapes)
+    assert offset_of(ir, node_of(ir, cls).name) is None

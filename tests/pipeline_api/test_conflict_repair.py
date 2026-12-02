@@ -18,7 +18,8 @@ from cleave.pipeline import update as update_module
 from cleave.pipeline.superopt import GraphSet
 from cleave.pipeline.update import engine
 from tests import _explicit_softmax as X
-from tests.update._programs import l2_normalized, mean_shifted, sum_normalized, sum_shifted
+from tests.update._programs import (l2_normalized, mean_shifted, rms_normalized, sum_normalized,
+                                    sum_shifted)
 
 ROW = dict(H=32, SQ=64, D=64)
 TOPK = 100000
@@ -107,13 +108,14 @@ def test_search_a_row_too_long_for_one_tile_has_no_plan_without_a_repair():
 
 
 def test_search_programs_that_are_not_attention_are_repaired_the_same_way():
-    """A carried sum, an L1 and an L2 norm in front of the contraction over their dim: at
-    4096 columns every tiling loops, and every one is repaired with the update the second
-    pass found for that program."""
+    """A carried sum, an L1 and an L2 norm and an RMS norm with its eps in front of the
+    contraction over their dim: at 4096 columns every tiling loops, and every one is
+    repaired with the update the second pass found for that program."""
     expected = {
         sum_shifted: ["(a + r)", "(r + (a * exp((m - m'))))", "(r + (a * exp((m - m'))))"],
         sum_normalized: ["(a + r)", "(r + (a * (m / m')))"],
         l2_normalized: ["(a + r)", "(r + (a * sqrt((m / m'))))"],
+        rms_normalized: ["(a + r)", "(r + (a * (rsqrt(m') / rsqrt(m))))"],
     }
     for fn, updates in expected.items():
         _, plans = scheduled(fn, dict(R=64, C=4096, D=64))

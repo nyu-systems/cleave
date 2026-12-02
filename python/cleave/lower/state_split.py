@@ -213,7 +213,12 @@ def combine_graph(solo, full: str, rules: tuple, split_factor: int, split_pos: i
     from ..ir.graph_utils import find_topo_sort
     from ..ir.ops import Mul, ReduceSum, wire_input
     from ..ir.rolling import build_expression
+    from ..ir.update_rule import offset_of
 
+    offset = offset_of(solo, full)
+    if offset is not None:  # the factors read the value with that constant in it
+        raise SplitRefused(f"a loop carries {full} with the constant {offset.adder} adds to "
+                           "it; the splits return it without")
     solo = solo.clone()
     by_name = {n.name: n for n in solo.nodes}
     full_node = by_name[full]

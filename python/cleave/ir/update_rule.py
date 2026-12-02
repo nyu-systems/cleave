@@ -13,13 +13,16 @@ An *expression* is a nested tuple over leaves: ``"a"`` (a state before the itera
 ``"r"`` (what the tile gives: the state's own op on the tile alone, computed with the new
 value of what it reads), and for a state that reads the conflict's bigger node ``"m"`` /
 ``"m'"`` (that node before / after the iteration); ``(unary, e)``; or ``(op, e1, e2)`` with
-``op`` in ``add sub mul div max``. Constants never occur.
+``op`` in ``add sub mul div max``. Constants never occur. The bigger node's value is the one
+the loop carries: with the constant the flat graph adds to it before anything else reads it
+(:class:`Offset`) in it.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import operator
 from dataclasses import dataclass
 
 # ----------------------------------------------------------------------------------- data
@@ -59,6 +62,62 @@ class Repair:
         """``{loop: factor or None}``: the in-place rescale of each loop's update
         (:func:`factor_of`; None for one that only accumulates)."""
         return {name: factor_of(self.update(name)) for name in self.loops}
+
+
+@dataclass(frozen=True)
+class Offset:
+    """A constant the flat graph adds to a full-extent value before anything else reads it.
+
+    ``(m / k) + c`` is ``(m + c * k) / k``: where the only reader of a value that adds its
+    tiles is a chain of multiplications and divisions by constants that ends in the
+    addition of one, a loop carries the value with that constant in it. It starts at the
+    constant in the value's own units (:meth:`value`) instead of zero, and the node that
+    added it (``adder``) is not in the loop. What the states read is the same, and it is
+    never computed from a zero: ``rsqrt(mean(x * x) + eps)`` is finite before the first
+    tile.
+    """
+
+    adder: str  # name of the node that adds the constant
+    const: float  # the constant it adds
+    scales: tuple  # (("mul" | "div", constant), ...) between the value and the adder, in order
+
+    def value(self, scalar=float, mul=operator.mul, div=operator.truediv):
+        """The constant in the units of the value, in floating point -- or, with
+        ``scalar``, ``mul`` and ``div`` of another arithmetic, in that one (the field the
+        update search tests in)."""
+        out = scalar(self.const)
+        for op, k in reversed(self.scales):
+            out = div(out, scalar(k)) if op == "mul" else mul(out, scalar(k))
+        return out
+
+    def scaled(self, carried):
+        """What the adder's readers read of ``carried``, the value with the constant in it:
+        the scales alone."""
+        for op, k in self.scales:
+            carried = carried * k if op == "mul" else carried / k
+        return carried
+
+
+def offset_of(flat_graph, full: str):
+    """The :class:`Offset` of node ``full`` of ``flat_graph``, or None: its value adds its
+    tiles, and the only path from it is through one-operand multiplications and divisions by
+    a constant to the addition of one, every value on the way in the dtype of ``full``."""
+    from .ops import Add, Div, Mul
+
+    node = next(n for n in flat_graph.nodes if n.name == full)
+    if getattr(type(node), "combine", None) != "add":
+        return None
+    dtype, scales = _dtype_of(node), []
+    while len(node.outputs) == 1:
+        node = node.outputs[0].dst_node
+        const = getattr(node, "const", None)
+        if (type(node) not in (Add, Mul, Div) or not const or node.const_on_left
+                or _dtype_of(node) != dtype):
+            return None
+        if type(node) is Add:
+            return Offset(node.name, float(const), tuple(scales))
+        scales.append(("mul" if type(node) is Mul else "div", float(const)))
+    return None
 
 
 # ---------------------------------------------------------------------------- expressions

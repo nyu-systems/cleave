@@ -149,6 +149,17 @@ def l2_normalized(x: cl.Tensor["R", "C"], v: cl.Tensor["C", "D"]):
     return (x / cl.sqrt(cl.sum(x * x, -1, keepdim=True))) @ v
 
 
+def rms_normalized(x: cl.Tensor["R", "C"], v: cl.Tensor["C", "D"]):
+    """``RMSNorm(x) @ v`` with its eps: the sum of squares is read through ``/ C`` and
+    ``+ eps``, in front of the contraction over the dim it is taken over."""
+    return cl.rms_norm(x, dim=-1, eps=EPS) @ v
+
+
+def rms_normalized_exact(x: cl.Tensor["R", "C"], v: cl.Tensor["C", "D"]):
+    """``rms_normalized`` without the eps."""
+    return cl.rms_norm(x, dim=-1) @ v
+
+
 # --------------------------------------------------------------------------------- access
 
 

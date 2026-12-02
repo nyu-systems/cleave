@@ -114,7 +114,7 @@ def replay(kernel: Flat, updates: dict, n: int, distribution: str, *, seed: int 
         own = kernel.state(inputs, p, t)
         m_old = state[full]
         m_new = evaluate(updates[full], {"a": m_old, "r": own[full]}).float()
-        tile = kernel.state(inputs, p, t, given={full: m_new})
+        tile = kernel.state(inputs, p, t, given=kernel.read_as(m_new))
         shared = {}  # the subterms over m, m' are one node each, whoever reads them
         new = {full: m_new}
         for acc in kernel.accs:
@@ -127,9 +127,10 @@ def replay(kernel: Flat, updates: dict, n: int, distribution: str, *, seed: int 
             if not why and not bool(torch.isfinite(new[acc]).all()):
                 why = f"non-finite {acc} after tile {k}"
         state = new
-    same_value = folds_to(state[kernel.full], ref_env[kernel.full].float(),
+    same_value = folds_to(state[full], kernel.carried(ref_env[full].float()),
                           lambda: kernel.magnitude(inputs, 0, n), n)
-    _, outputs = values(kernel.graph(n), inputs, given=state)
+    _, outputs = values(kernel.graph(n), inputs, given={
+        **{acc: state[acc] for acc in kernel.accs}, **kernel.read_as(state[full])})
     worst = 0.0
     for out, ref in zip(outputs, reference):
         if not why and not bool(torch.isfinite(out.float()).all()):

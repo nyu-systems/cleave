@@ -17,6 +17,11 @@ name.
 for every draw of ``DRAWS`` and every prefix of ``STEPS``: every row of every case is a test.
 Where the graph cannot be built or evaluated so, there is no test (``NO_TEST``) and no rule.
 
+The full-extent value is tested as the loop carries it: with the constant the flat graph
+adds to it before anything else reads it (``update_rule.Offset``) in it, from the first
+iteration on. The tile and the states under it are the flat graph's own, which adds that
+constant itself.
+
 The full-extent value's own update is a function of its old value and its value on the
 tile only where the field gives its op one: ``reference_set(flat, ordered=True)`` is the
 same data with a max evaluated by its laws (``field``). The states under it are tested on
@@ -32,7 +37,7 @@ from dataclasses import dataclass, field as dfield
 
 import numpy as np
 
-from ...ir.update_rule import signature
+from ...ir.update_rule import offset_of, signature
 from ...runtime.reference import values
 from . import field
 from .texts import NO_TEST, Refused
@@ -64,12 +69,6 @@ def folds_to(combined, whole, magnitude, count: int) -> bool:
     that is not a running reduction of the looped dim misses by far more."""
     bound = (count + 1) * 2.0 ** -23 * magnitude()
     return bool(((combined.float() - whole.float()).abs() <= bound).all())
-
-
-def start_of(flat_graph_node):
-    """Where a loop starts the state of ``flat_graph_node`` when other updates read it
-    (``carry_init`` of its class; None: zero)."""
-    return getattr(type(flat_graph_node), "carry_init", None)
 
 
 def _node(graph, name):
@@ -139,6 +138,7 @@ class Flat:
         self._want = signature(self.program_graph, dtypes=self.dtype != "float32")
         self.sizes = {s: self.recipe.sizes[s] for s in self.recipe.symbols
                       if s not in self._looped}
+        self.offset = offset_of(self.program_graph, self.full)
 
     def graph(self, n: int):
         """The flat graph with the looped dim at ``n``: the program's graph, or no test."""
@@ -221,14 +221,21 @@ class Flat:
         names = (self.full, *self.accs)
         return {k: env[k] for k in names}, {k: zeros[k] for k in names}
 
+    def field_carried(self, value):
+        """The full-extent value ``value`` as the loop carries it: with its offset in it."""
+        if self.offset is None:
+            return value
+        return field.add(value, int(self.offset.value(field.scalar, field.mul, field.div)))
+
     def field_start(self, like: dict) -> dict:
-        """The state before the first iteration: the full-extent value's start value (its
-        ``carry_init``, zero where it has none) and zeros."""
+        """The state before the first iteration: the full-extent value's start value (the
+        ``carry_init`` of its class; else zero, as the loop carries it) and zeros."""
         import torch
 
-        init = start_of(self.node(self.tile, self.full))
-        start = 0 if init is None else field.scalar(init)
-        out = {self.full: torch.full_like(like[self.full], start)}
+        init = getattr(type(self.node(self.tile, self.full)), "carry_init", None)
+        zero = torch.zeros_like(like[self.full])
+        out = {self.full: self.field_carried(zero) if init is None
+               else torch.full_like(zero, field.scalar(init))}
         for acc in self.accs:
             out[acc] = torch.zeros_like(like[acc])
         return out
@@ -265,15 +272,29 @@ class Flat:
             return operands[0].sum(dim=node.axis).reshape(env[self.full].shape)
         return REFERENCES[type(node)](node, operands).float().reshape(env[self.full].shape)
 
+    def carried(self, value):
+        """The float full-extent value ``value`` as the loop carries it (``field_carried``)."""
+        return value if self.offset is None else value + self.offset.value()
+
     def start(self, like: dict) -> dict:
         """The float state before the first iteration: the start value and zeros."""
         import torch
 
-        init = start_of(self.node(self.tile, self.full))
-        out = {self.full: torch.full_like(like[self.full], 0.0 if init is None else init)}
+        init = getattr(type(self.node(self.tile, self.full)), "carry_init", None)
+        zero = torch.zeros_like(like[self.full])
+        out = {self.full: self.carried(zero) if init is None else torch.full_like(zero, init)}
         for acc in self.accs:
             out[acc] = torch.zeros_like(like[acc])
         return out
+
+    def read_as(self, carried) -> dict:
+        """What to give an instance (``given`` of :meth:`state`) for its states to read the
+        full-extent value ``carried`` as the loop holds it: the value itself, or -- where
+        the loop holds it with its offset -- what the node that adds the offset would have
+        given its readers."""
+        if self.offset is None:
+            return {self.full: carried}
+        return {self.offset.adder: self.offset.scaled(carried)}
 
 
 @dataclass(eq=False)
@@ -322,6 +343,9 @@ def extension(flat: Flat, inputs, prefix: int, label: str, ordered: bool = False
     tile, tile_zeros = flat.field_state(inputs, prefix, t, given={flat.full: new[flat.full]},
                                         given_zeros={flat.full: new_zeros[flat.full]},
                                         ordered=ordered)
+    new[flat.full] = flat.field_carried(new[flat.full])
+    if prefix:
+        old[flat.full] = flat.field_carried(old[flat.full])
     zeros = {"old": old_zeros, "new": new_zeros, "tile": tile_zeros, "own": own_zeros}
     return Case(label, prefix, old, new, tile, own, flat.full, zeros)
 

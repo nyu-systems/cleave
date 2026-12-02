@@ -2840,42 +2840,50 @@
      "t4"
     ],
     [
-     "sqrt",
+     "add",
      [
-      "t4"
+      "t4",
+      1e-06
      ],
      "t5"
     ],
     [
-     "div",
+     "sqrt",
      [
-      1.0,
       "t5"
      ],
      "t6"
     ],
     [
-     "mul",
+     "div",
      [
-      "t0",
+      1.0,
       "t6"
      ],
      "t7"
     ],
     [
-     "matmul",
+     "mul",
      [
-      "t7",
-      "t1",
-      false,
-      false
+      "t0",
+      "t7"
      ],
      "t8"
     ],
     [
+     "matmul",
+     [
+      "t8",
+      "t1",
+      false,
+      false
+     ],
+     "t9"
+    ],
+    [
      "create_tiled_output",
      [
-      "t8"
+      "t9"
      ]
     ]
    ],
@@ -2944,46 +2952,54 @@
      "t4"
     ],
     [
-     "sqrt",
+     "add",
      [
-      "t4"
+      "t4",
+      1e-06
      ],
      "t5"
     ],
     [
-     "div",
+     "sqrt",
      [
-      1.0,
       "t5"
      ],
      "t6"
     ],
     [
-     "mul",
+     "div",
      [
-      "t0",
+      1.0,
       "t6"
      ],
      "t7"
     ],
     [
-     "matmul",
+     "mul",
      [
-      "t7",
-      "t1",
-      false,
-      false
+      "t0",
+      "t7"
      ],
      "t8"
     ],
     [
+     "matmul",
+     [
+      "t8",
+      "t1",
+      false,
+      false
+     ],
+     "t9"
+    ],
+    [
      "create_tiled_output",
      [
-      "t8"
+      "t9"
      ]
     ]
    ],
-   "max_ops": 13,
+   "max_ops": 14,
    "split_k": [
     4,
     8,

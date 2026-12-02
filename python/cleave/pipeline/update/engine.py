@@ -56,6 +56,7 @@ class Derivation:
     timings: dict = field(default_factory=dict)
     budget: int = 0  # the largest budget a hole was searched at
     unary: tuple = ()
+    offset: object = None  # update_rule.Offset: the constant ``full`` is carried with
     seconds: float = 0.0
     from_store: bool = False  # read back from ``store`` (tested again), not derived here
     bug: bool = False  # refused with BUG: an unexpected exception (never stored)
@@ -224,6 +225,7 @@ def _run(d, flat_graph, recipe, max_budget, rank_cases, t0):
     full, loops = d.full, d.loops
     looped = looped_dim(recipe, flat_graph, full, loops)
     flat = d.flat = ref.Flat(recipe, flat_graph, full, loops, looped, dtype="float32")
+    d.offset = flat.offset
     cases, own_cases = reference_data(flat)
     d.references = cases
     d.cases = [c.label for c in cases]
@@ -299,6 +301,9 @@ def describe(d: Derivation, out=print, *, timings: bool = True) -> None:
             out(f"(read from the update store and tested again, {d.seconds:.2f} s)")
         return
     out(f"loop: full-extent value {d.full}; states under it {list(d.loops)}; key {d.key[:16]}")
+    if d.offset is not None:
+        out(f"{d.full} is carried with the constant {d.offset.adder} adds to it: it starts at "
+            f"{d.offset.value():g}")
     out(f"unary ops read off the flat graph: {list(d.unary)}; binary: + - * / and each "
         "state's own op")
     if d.cases:
