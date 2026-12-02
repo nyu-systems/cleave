@@ -61,8 +61,7 @@ All demos share the same flags (`python demo/<name>.py --help`):
 
 - one flag per dimension (`--M 256 --K 8192`), `--preset fast|default|exhaustive` (plus
   demo-specific presets), `--topk`, `--split DIM:f1,f2` (`none` disables), `--max-ops`,
-  `--fusion auto|force|off`, `--max-parallel`, `--warmup/--iters`, `--no-cache`,
-  `--save DIR`, `-v`, `--json`.
+  `--max-parallel`, `--warmup/--iters`, `--no-cache`, `--save DIR`, `-v`, `--json`.
 
 | Demo | Operator |
 | --- | --- |

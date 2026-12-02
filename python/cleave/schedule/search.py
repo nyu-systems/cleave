@@ -7,7 +7,7 @@ from .policy.default import DefaultPolicy, TCPolicy
 from .policy.hint import TileDict
 
 
-def _policy(main_graph: Graph, force_fusion: bool = False):
+def _policy(main_graph: Graph):
     arch = current_target().arch
     is_tensorcore = False
     output_nodes = []
@@ -17,13 +17,12 @@ def _policy(main_graph: Graph, force_fusion: bool = False):
         elif isinstance(node, OutputNode):
             output_nodes.append(node)
     cls = TCPolicy if is_tensorcore else DefaultPolicy
-    return cls(output_nodes, arch, force_fusion=force_fusion, flat_graph=main_graph)
+    return cls(output_nodes, arch, flat_graph=main_graph)
 
 
 def search_tiling(
     main_graph: Graph,
     topk: int,
-    force_fusion: bool = False,
     accept: Optional[Callable[[TileDict], bool]] = None,
     repair: Optional[Callable[[TileDict], bool]] = None,
 ) -> List[Graph]:
@@ -37,7 +36,7 @@ def search_tiling(
     (``TileDict.unresolved``) is handed to it as well, to be turned down with that reason.
     Without ``repair``, the tilings with a conflict are left out. ``accept`` is asked
     first."""
-    return _policy(main_graph, force_fusion).emit_config(topk, accept=accept, repair=repair)
+    return _policy(main_graph).emit_config(topk, accept=accept, repair=repair)
 
 
 def probe_conflicts(main_graph: Graph) -> tuple:

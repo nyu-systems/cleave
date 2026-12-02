@@ -79,7 +79,7 @@ def test_topk_is_cut_after_the_repair(traced):
         with pytest.raises(ScheduleRejected, match="the tiling has no repair for it"):
             schedule_kernel(cand)
     rejected = Counter()
-    tiles = plans._search(traced, 4, False, None, rejected)
+    tiles = plans._search(traced, 4, None, rejected)
     assert len(tiles) == 4 and _kinds(tiles) == {"one tile": 4}
     assert X.NO_RULE in NO_UPDATE and rejected == {NO_UPDATE: 12}
 
@@ -92,7 +92,7 @@ def test_a_user_accept_hint_still_applies(traced):
         return cand.output_tile[-1] == 64
 
     rejected = Counter()
-    tiles = plans._search(traced, 1000, False, {"accept": user}, rejected)
+    tiles = plans._search(traced, 1000, {"accept": user}, rejected)
     assert len(tiles) == 2 and {t.output_tile[-1] for t in tiles} == {64}
     assert _kinds(tiles) == {"one tile": 2}
     # The hint is asked first, about every tiling (``emit_config``), and only the 8 it lets
@@ -107,9 +107,8 @@ def test_a_bug_inside_the_repair_is_a_refused_graph_that_names_it(flash, monkeyp
 
     monkeypatch.setattr(repair, "assemble", broken)
     with pytest.raises(ScheduleRejected, match="^RuntimeError: boom$"):
-        plans._search(flash, 4, False, None)
-    planset = P.schedule(_graphs(X.flash_attention, SMALL),
-                         P.ScheduleConfig(topk=4, fusion="off"))
+        plans._search(flash, 4, None)
+    planset = P.schedule(_graphs(X.flash_attention, SMALL), P.ScheduleConfig(topk=4))
     assert len(planset) == 0
     assert [r.reason for r in planset.refused] == ["ScheduleRejected: RuntimeError: boom"]
     assert "1x ScheduleRejected: RuntimeError: boom" in planset.summary()
@@ -136,7 +135,7 @@ WALKED_ROW = "per iteration"
 def test_no_candidate_left_says_why(fn, shapes, reasons):
     """A graph with no tiling left is refused once, and the refusal counts the tilings that
     were turned down, by reason."""
-    planset = P.schedule(_graphs(fn, shapes), P.ScheduleConfig(topk=16, fusion="off"))
+    planset = P.schedule(_graphs(fn, shapes), P.ScheduleConfig(topk=16))
     assert len(planset) == 0
     (refusal,) = planset.refused
     assert isinstance(refusal.error, ScheduleRejected)

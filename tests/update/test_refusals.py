@@ -334,7 +334,7 @@ def test_a_bug_in_the_search_names_itself_and_is_not_kept(monkeypatch, tmp_path)
         (ir,) = plans.lower(graph)
         assert plans.repair_of(ir, conflict) == "RuntimeError: boom (a bug in the update search)"
         reasons = Counter()
-        kept = plans._search(ir, 1000, False, None, reasons)
+        kept = plans._search(ir, 1000, None, reasons)
         assert set(reasons) == {
             f"{conflict.full}: RuntimeError: boom (a bug in the update search)"}
         assert all(not cand.conflicts and not cand.repairs for cand in kept)

@@ -99,11 +99,11 @@ def _lower(program):
     return graph
 
 
-def _policy(graph, force_fusion=False):
+def _policy(graph):
     """The policy ``search_tiling`` builds for ``graph``."""
     outputs = [n for n in graph.nodes if isinstance(n, OutputNode)]
     cls = TCPolicy if any(isinstance(n, Matmul) for n in graph.nodes) else DefaultPolicy
-    return cls(outputs, current_target().arch, force_fusion=force_fusion, flat_graph=graph)
+    return cls(outputs, current_target().arch, flat_graph=graph)
 
 
 def _groups(graph):

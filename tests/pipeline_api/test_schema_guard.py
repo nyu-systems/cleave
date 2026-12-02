@@ -144,7 +144,7 @@ def digests() -> dict:
     for name, (fn, shapes, case) in KERNELS.items():
         ir = _lowered(fn, shapes)
         assert X.maxes(ir), f"{name}: no max in the flat graph"
-        for cand in _search(ir, 1000, False, None):
+        for cand in _search(ir, 1000, None):
             tile = OUTPUT_TILE.get(name, list(cand.output_tile))
             steps = STEPS.get(name, _steps(cand))
             if (cand.n_threads == 128 and list(cand.output_tile) == tile

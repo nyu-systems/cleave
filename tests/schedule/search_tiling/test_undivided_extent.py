@@ -132,9 +132,8 @@ def test_a_matmul_over_one_element_is_refused_with_its_reason(n):
 
 def test_the_policy_itself_raises_the_refusal():
     ir = _lowered(X.flash_attention, _shapes(1000))
-    for force in (False, True):
-        with pytest.raises(ScheduleRejected, match=NO_MULTIPLE_OF_16):
-            list(search_tiling(ir, topk=16, force_fusion=force))
+    with pytest.raises(ScheduleRejected, match=NO_MULTIPLE_OF_16):
+        list(search_tiling(ir, topk=16))
 
 
 @pytest.mark.parametrize("skv", [96, 1024, 1536])
@@ -381,9 +380,8 @@ def test_a_row_count_with_no_step_a_tensor_core_tile_takes_is_refused_with_its_r
     shapes = dict(M=100, K=256, N=128)
     reason = _no_tile(0, 100, "1, 2, 4, 100")
     ir = _lowered(plain_matmul, shapes)
-    for force in (False, True):
-        with pytest.raises(ScheduleRejected, match=reason):
-            list(search_tiling(ir, topk=16, force_fusion=force))
+    with pytest.raises(ScheduleRejected, match=reason):
+        list(search_tiling(ir, topk=16))
     plans = P.schedule(GraphSet.identity(trace(plain_matmul, shapes, cl.f16)),
                        P.ScheduleConfig(topk=16))
     assert not plans and plans.refused

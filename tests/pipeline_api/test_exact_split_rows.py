@@ -132,7 +132,7 @@ def test_search_the_partial_loops_over_the_keys_of_its_split(cache_root):
     prog = trace(rows, SHAPES, cl.f16)
     graph = _flash(prog)
     (solo,) = lower(graph)
-    solo_steps = sorted({_key_step(c) for c in _search(solo, 1000, False, None)})
+    solo_steps = sorted({_key_step(c) for c in _search(solo, 1000, None)})
     assert solo_steps == [64, 128, 256]
     for factor in FACTORS:
         keys = SHAPES["C"] // factor
@@ -149,7 +149,7 @@ def test_search_the_partial_loops_over_the_keys_of_its_split(cache_root):
 
         served, rejected = Counter(), Counter()
         lowered = 0
-        cands = _search(partial, 1000, False, None, rejected)
+        cands = _search(partial, 1000, None, rejected)
         assert not rejected, rejected  # none is refused
         for cand in cands:
             step = _key_step(cand)

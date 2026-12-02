@@ -406,7 +406,7 @@ def test_the_filter_of_repaired_tilings_schedules_as_the_build_does(
 
     monkeypatch.setattr(schedule, "search_tiling", listening)
     rejected = Counter()
-    kept = plans._search(ir, 1000, False, None, rejected)
+    kept = plans._search(ir, 1000, None, rejected)
     assert [ok for _, ok in asked] == [_build(c)[0] is not None for c, _ in asked]
     served = [c for c, ok in asked if ok]
     assert served and len(served) < len(asked)
@@ -426,7 +426,7 @@ def test_the_filter_of_repaired_tilings_schedules_as_the_build_does(
     n_asked = len(asked)
     del asked[:]
     probed = Counter()
-    assert plans._search(ir, 1000, False, None, probed) == []
+    assert plans._search(ir, 1000, None, probed) == []
     assert len(asked) == n_asked and not any(ok for _, ok in asked)
     # what is turned down before the build's own check (by the tile maps, by the assembly)
     # keeps its reason; every tiling ``apply_tiling`` builds, served before or not, is

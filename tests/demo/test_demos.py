@@ -84,7 +84,6 @@ def test_demo_emits_recorded_search(monkeypatch, request, case):
     assert so.resolve_max_ops(program) == rec["max_ops"]
     assert sc.split_k == tuple(rec["split_k"])
     assert sc.topk == 1000
-    assert sc.fusion == ("force" if name == "qknorm" else "auto")
 
 
 def test_every_demo_has_a_case():

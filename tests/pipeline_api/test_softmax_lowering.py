@@ -101,7 +101,7 @@ def test_a_looped_tiling_of_the_identity_graph_carries_the_found_repair():
     _, ir = _lowered(flash, SHAPES)
     (full,) = [n for n in ir.nodes if type(n) is ReduceMax]
     rejected = Counter()
-    cands = _search(ir, 4, False, None, rejected)
+    cands = _search(ir, 4, None, rejected)
     assert len(cands) == 4 and not rejected
     for cand in cands:
         (conflict,) = cand.conflicts
@@ -196,7 +196,7 @@ def test_refusal_reason_reaches_the_plan_summary():
     No tiling, and the summary says why."""
     prog = trace(cube, dict(R=64, C=16384), cl.f16)
     plans = P.schedule(GraphSet.identity(prog), P.ScheduleConfig(topk=4))
-    assert not plans and plans.refused  # (fusion="auto": once unforced, once forced)
+    assert not plans and plans.refused
     for refusal in plans.refused:
         text = str(refusal.error)
         assert text.startswith("no tiling candidates ("), text

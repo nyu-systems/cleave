@@ -12,13 +12,12 @@ def test_qknorm():
     # QKNorm (RMSNorm on Q and K, then grouped-query flash attention) fuses two
     # RMSNorm reductions over the head dim with the QK^T / softmax / P@V attention
     # block. Its QK^T matmul takes two computed (RMS-normalized) operands, and the
-    # RMSNorm reductions leave rank-2 (batch, seq) intermediates -- the schedule
-    # only enumerates candidates for this fused shape under forced fusion. This
-    # guards that search_tiling enumerates candidates without crashing.
+    # RMSNorm reductions leave rank-2 (batch, seq) intermediates. This guards that
+    # search_tiling enumerates candidates for this fused shape without crashing.
     B, H_Q, H_KV, S_Q, S_KV, HD = 1, 64, 8, 4096, 4096, 128
     main_graph = qknorm_graph(B, H_Q, H_KV, S_Q, S_KV, HD)
 
-    candidates = search_tiling(main_graph, topk=32, force_fusion=True)
+    candidates = search_tiling(main_graph, topk=32)
 
     assert (
         len(candidates) > 0
@@ -35,7 +34,7 @@ def test_qknorm_transposed_normalized_key_is_not_charged_a_second_staging_buffer
     graph = qknorm_graph(1, 64, 8, 4096, 4096, 128)
     outputs = [n for n in graph.nodes if isinstance(n, OutputNode)]
     arch = current_target().arch
-    policy = TCPolicy(outputs, arch, force_fusion=True, flat_graph=graph)
+    policy = TCPolicy(outputs, arch, flat_graph=graph)
     template = policy.emit_config(1)[0]
     rstep_map = {k: {ax: 128 for ax in v} for k, v in template.rstep_map.items()}
     td = policy.compute_tile_dict([1, 64, 128], rstep_map)
@@ -44,7 +43,7 @@ def test_qknorm_transposed_normalized_key_is_not_charged_a_second_staging_buffer
     assert policy._staged_operand_indices(qk, own) == ()
     assert (td.valid, td.smem_cost) == (True, 163840) and td.smem_cost <= arch.smem_cap
 
-    candidates = search_tiling(graph, topk=100000, force_fusion=True)
+    candidates = search_tiling(graph, topk=100000)
     by_tile = Counter((tuple(c.output_tile), c.n_threads) for c in candidates)
     # One candidate a kernel: 21, 3 a tile at 128 threads. The sums of squares of the two
     # RMS norms are held whole (QK^T contracts the normed dim), and QK^T under them is

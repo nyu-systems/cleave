@@ -634,7 +634,6 @@ def test_the_pipeline_reports_an_unserved_output_with_its_reason(fn, sizes, reas
 
     plans = P.schedule(GraphSet.identity(trace(fn, sizes, cl.f16)), P.ScheduleConfig(topk=8))
     assert not list(plans)
-    # refused once as it is and once more under forced fusion, for the same reason
     assert plans.refused and {str(r.error) for r in plans.refused} == {reason}
     assert all(type(r.error) is ScheduleRejected for r in plans.refused)
 

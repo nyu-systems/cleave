@@ -82,7 +82,7 @@ class DefaultPolicy:
     # divide an axis (``dfs_smem_tile``); ``TCPolicy`` takes dividing steps only.
     PADDED_OUTPUT_TILES = True
 
-    def __init__(self, output_nodes, arch, force_fusion=False, flat_graph=None) -> None:
+    def __init__(self, output_nodes, arch, flat_graph=None) -> None:
         self.arch = arch
         self.ordered_nodes = list(
             filter(
@@ -132,7 +132,6 @@ class DefaultPolicy:
                 anc_ax for (anc_ax, _desc_ax) in axis_pairs
             )
         self.compatible_reduction_groups = self._get_compatible_reduction_groups()
-        self.force_fusion = force_fusion
         self.flat_graph = flat_graph
         self.canonical_output_node = self._select_canonical_output_node()
         # Output groups that reduce over orthogonal axes (attention backward: dQ sums over
@@ -727,7 +726,7 @@ class DefaultPolicy:
                         * nbytes
                     )
                 # TODO (david): add extra traffic whenever we need to load from higher-level memory again?
-                # e.g., nodes out of reduction block? this may happen when force_fusion is set to True.
+                # e.g., nodes out of reduction block?
             for edge in node.outputs:
                 if edge.dst_node.is_output() and (
                     not list(output_shapes[edge.src_id]) or not list(node.get_shape(edge.src_id))
@@ -1783,10 +1782,8 @@ class DefaultPolicy:
 
 
 class TCPolicy(DefaultPolicy):
-    def __init__(self, output_nodes, arch, force_fusion=False, flat_graph=None):
-        super().__init__(
-            output_nodes, arch, force_fusion=force_fusion, flat_graph=flat_graph,
-        )
+    def __init__(self, output_nodes, arch, flat_graph=None):
+        super().__init__(output_nodes, arch, flat_graph=flat_graph)
         self.wmma = [64, 32, 32]  # M, N, K
 
     def _assign_reduce_step(self, node):

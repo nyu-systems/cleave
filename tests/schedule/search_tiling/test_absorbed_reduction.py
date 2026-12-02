@@ -44,11 +44,11 @@ CASES = {
 }
 
 
-def _policy(graph, force_fusion):
+def _policy(graph):
     """The policy ``search_tiling`` builds for ``graph``."""
     outputs = [n for n in graph.nodes if isinstance(n, OutputNode)]
     cls = TCPolicy if any(isinstance(n, Matmul) for n in graph.nodes) else DefaultPolicy
-    return cls(outputs, current_target().arch, force_fusion=force_fusion, flat_graph=graph)
+    return cls(outputs, current_target().arch, flat_graph=graph)
 
 
 def _step(node, cand):
@@ -111,7 +111,7 @@ def unformatted(monkeypatch):
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_absorbed_reduction_keeps_its_whole_axis(name, unformatted):
     build, dims, options = CASES[name]
-    policy = _policy(build(*dims), options.get("force_fusion", False))
+    policy = _policy(build(*dims))
     candidates = policy.emit_config(options.get("topk", 1000))
 
     n_absorbed = 0
@@ -180,7 +180,7 @@ def test_refuses_to_step_an_axis_that_an_absorbed_reduction_holds_whole(K, propo
     # Rank 128: at the end2end case's rank of 16 the up projection never iterates. M = 64: at
     # M = 16 only 32-thread candidates are emitted (16 rows per warp of the register operand of
     # (X @ A) @ B, see test_register_operand_layout.py), and none of those steps all three.
-    policy = _policy(g.lora_graph(64, 4096, K, 128), False)
+    policy = _policy(g.lora_graph(64, 4096, K, 128))
     candidates = policy.emit_config(1000)
     assert len(candidates) == proposed
     for cand in candidates:
@@ -228,7 +228,7 @@ def test_a_candidate_whose_kernel_does_not_fit_is_not_proposed():
     memory; the kernel that is generated needs 196608, against a cap of 167936. Such
     candidates were emitted as valid, ranked on the smaller figure, and failed to compile.
     """
-    policy = _policy(g.mla_decode_bhsd_graph(2, 128, 4096, 512, 64), False)
+    policy = _policy(g.mla_decode_bhsd_graph(2, 128, 4096, 512, 64))
     cap = current_target().arch.smem_cap
 
     # The candidate of the report, by hand: named steps fit, the kernel does not.
@@ -285,7 +285,7 @@ def test_an_ancestor_reduction_may_still_loop_on_its_own(build, dims, expected):
     when the walk is pruned on the kernel's rating. The LoRA counts pinned in
     ``test_refuses_to_step_an_axis_that_an_absorbed_reduction_holds_whole`` do.
     """
-    policy = _policy(build(*dims), False)
+    policy = _policy(build(*dims))
     found = {}
     for cand in policy.emit_config(1000):
         iterates = tuple(
@@ -301,7 +301,7 @@ def test_lora_proposes_what_it_did():
     """The end2end LoRA case has no absorbed reduction: nothing about it may move. (26
     candidates, not the 720 of old: its two K matmuls step together and its 16 rows go to
     one warp, test_lora.py.)"""
-    candidates = _policy(g.lora_graph(16, 4096, 4096, 16), False).emit_config(1000)
+    candidates = _policy(g.lora_graph(16, 4096, 4096, 16)).emit_config(1000)
     assert len(candidates) == 26
     assert not any(_absorbed(cand) for cand in candidates)
 
@@ -324,7 +324,7 @@ def test_the_search_rates_a_kernel_once(build, dims):
     of the walk, and as the kernel of the states that map to it. (Rating it once per such
     state doubled the search time of the attention graphs.)
     """
-    policy = _policy(build(*dims), False)
+    policy = _policy(build(*dims))
     rate, rated = policy._rate_steps, {}
 
     def counting(output_tile, rstep_map):

@@ -109,13 +109,13 @@ CASES = {
 }
 
 
-def _proposals(ir, force=False):
+def _proposals(ir):
     """``(tilings, reasons)``: every tiling the policy proposes for ``ir`` whose conflicts
     all have a repair (by hand, ``ir.hand``), none of them built yet; and why the others
     were rejected, as ``{(None, folded reason): count}``: the engine's reason for a
     conflict without a repair."""
     repair = X.repairer(ir, build=False)
-    cands = search_tiling(ir, topk=1000, force_fusion=force, repair=repair)
+    cands = search_tiling(ir, topk=1000, repair=repair)
     return cands, Counter({(None, stream.reason_key(text)): n
                            for text, n in repair.reasons.items()})
 
@@ -155,11 +155,10 @@ def _histogram(reasons, expected):
 
 
 @pytest.mark.parametrize("name", sorted(CASES))
-@pytest.mark.parametrize("force", [False, True], ids=["search", "forced-fusion"])
-def test_no_looped_kernel(name, force):
+def test_no_looped_kernel(name):
     fn, shapes, refused, n_built, refusals = CASES[name]
     ir = X.repaired_ir(fn, shapes, *refused)
-    cands, unrepaired = _proposals(ir, force)
+    cands, unrepaired = _proposals(ir)
     kernels, reasons = _census(cands)
     n_maxes = sum(type(n) is ReduceMax for n in ir.nodes)
 
@@ -175,7 +174,7 @@ def test_no_looped_kernel(name, force):
     assert _histogram(reasons + unrepaired, refusals) == Counter(dict(refusals))
     # the filter keeps exactly the kernels that build
     keep = X.repairer(ir)
-    kept = search_tiling(ir, topk=1000, force_fusion=force, repair=keep)
+    kept = search_tiling(ir, topk=1000, repair=keep)
     assert len(kept) == n_built
     assert len(kept) + sum(keep.reasons.values()) == len(cands) + sum(unrepaired.values())
     assert Counter({stream.reason_key(text): n for text, n in keep.reasons.items()}) == Counter(
@@ -209,7 +208,7 @@ def test_search_the_engine_gives_the_trailing_axis_no_rule():
         assert re.fullmatch(r"no update of mma_\d+ within \d+ ops reproduces the flat graph on "
                             r"its prefixes", whys[0]), whys[0]
         rejected = Counter()
-        kept = _search(ir, 1000, False, None, rejected)
+        kept = _search(ir, 1000, None, rejected)
         assert not any(c.conflicts for c in kept), g.summary()
         assert set(rejected) == {f"{conflicts[0].full}: {whys[0]}"}, g.summary()
 

@@ -52,11 +52,10 @@ class Refusal:
 
 class PlanSet(Sequence):
     def __init__(self, plans, graphs: GraphSet | None = None, config: ScheduleConfig | None = None,
-                 refused=(), *, forced_fusion: bool = False, seconds: float = 0.0,
-                 rejected: Counter | None = None):
+                 refused=(), *, seconds: float = 0.0, rejected: Counter | None = None):
         self.plans, self.graphs, self.config = list(plans), graphs, config
         self.refused: list[Refusal] = list(refused)
-        self.forced_fusion, self.seconds = forced_fusion, seconds
+        self.seconds = seconds
         # Tilings the policy proposed that have no kernel, by reason ("g0 solo main: ..."):
         # a conflict of their tile maps without a repair, or a repair the loop cannot carry.
         # ``refused`` says why a whole graph has no plan; this, why it has fewer.
@@ -74,8 +73,7 @@ class PlanSet(Sequence):
 
     def filter(self, fn: Callable[[Plan], bool]) -> "PlanSet":
         return PlanSet([p for p in self.plans if fn(p)], self.graphs, self.config, self.refused,
-                       forced_fusion=self.forced_fusion, seconds=self.seconds,
-                       rejected=self.rejected)
+                       seconds=self.seconds, rejected=self.rejected)
 
     def variants(self) -> dict[str, dict[str, list[Plan]]]:
         out: dict[str, dict[str, list[Plan]]] = {}
@@ -88,8 +86,6 @@ class PlanSet(Sequence):
         for variant, roles in self.variants().items():
             parts.append(f"{variant}: " + ", ".join(f"{r}={len(ps)}" for r, ps in roles.items()))
         line = f"{len(self)} plans ({'; '.join(parts) or 'none'})"
-        if self.forced_fusion:
-            line += " [fusion forced]"
         if self.refused:
             hist = Counter(r.reason for r in self.refused)
             line += "\n  refused: " + "; ".join(f"{n}x {k}" for k, n in hist.most_common())
@@ -366,8 +362,7 @@ def describe_tile(t) -> str:
 NO_TILING = "no tiling candidates"
 
 
-def _search(ir_graph, topk: int, force: bool, hints: dict | None,
-            rejected: Counter | None = None):
+def _search(ir_graph, topk: int, hints: dict | None, rejected: Counter | None = None):
     """The top ``topk`` tilings of one lowered graph.
 
     A tiling whose tile maps had a conflict (``schedule.conflicts``: a reduction held whole
@@ -409,7 +404,7 @@ def _search(ir_graph, topk: int, force: bool, hints: dict | None,
         return True
 
     try:
-        return list(search_tiling(ir_graph, topk=topk, force_fusion=force, repair=repair, **kw))
+        return list(search_tiling(ir_graph, topk=topk, repair=repair, **kw))
     except ScheduleRejected:
         raise  # the policy's own refusal of the whole graph, with its reason
     except Exception as e:  # noqa: BLE001
@@ -444,7 +439,7 @@ def _no_tiling(ir, reasons: Counter) -> str:
     return why
 
 
-def _schedule_once(graphs: GraphSet, config: ScheduleConfig, force: bool):
+def _schedule_once(graphs: GraphSet, config: ScheduleConfig):
     plans, refused, rejected = [], [], Counter()
     program = graphs.program
     topk, hints = config.topk, config.hints
@@ -452,7 +447,7 @@ def _schedule_once(graphs: GraphSet, config: ScheduleConfig, force: bool):
     def add(g, variant, role, ir, factor, inputs=None):
         reasons = Counter()
         try:
-            tiles = _search(ir, topk, force, hints, reasons)
+            tiles = _search(ir, topk, hints, reasons)
         except ScheduleRejected as e:
             refused.append(Refusal(g.index, variant, role, e))
             return
@@ -539,11 +534,6 @@ def schedule(graphs: GraphSet | Sequence[SearchedGraph], config: ScheduleConfig 
         graphs = list(graphs)
         graphs = GraphSet(graphs, graphs[0].program if graphs else None)
     t0 = time.perf_counter()
-    force = config.fusion == "force"
-    plans, refused, rejected = _schedule_once(graphs, config, force)
-    if not plans and config.fusion == "auto":
-        force = True
-        plans, retry_refused, rejected = _schedule_once(graphs, config, True)
-        refused += retry_refused
-    return PlanSet(plans, graphs, config, refused, forced_fusion=force,
-                   seconds=time.perf_counter() - t0, rejected=rejected)
+    plans, refused, rejected = _schedule_once(graphs, config)
+    return PlanSet(plans, graphs, config, refused, seconds=time.perf_counter() - t0,
+                   rejected=rejected)

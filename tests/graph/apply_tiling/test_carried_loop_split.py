@@ -108,7 +108,7 @@ def _key(cand):
 def _kept(ir):
     """``(keys of the tilings the pipeline's search keeps, the reasons of the others)``."""
     rejected = Counter()
-    kept = {_key(c) for c in _search(ir, 1000, False, None, rejected)}
+    kept = {_key(c) for c in _search(ir, 1000, None, rejected)}
     return kept, rejected
 
 

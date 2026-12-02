@@ -62,7 +62,7 @@ def tilings(ir):
     """``(tilings kept, reasons of the others)`` as the pipeline searches ``ir``: the
     second pass is asked for every conflict a tiling shows."""
     reasons = Counter()
-    return plans._search(ir, 1000, False, None, reasons), reasons
+    return plans._search(ir, 1000, None, reasons), reasons
 
 
 def test_search_a_sum_in_front_of_its_sums_is_carried_by_their_loop():
