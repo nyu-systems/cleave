@@ -230,6 +230,18 @@ def annotate_tinfo(graph: Graph, is_main: bool = False) -> Graph:
                     node.stage_fragment_operands_in_shared = tuple(
                         sorted(set(node.stage_fragment_operands_in_shared) | transposed)
                     )
+                # A computed B operand read untransposed (``a @ (b @ W)``: the inner gemm
+                # feeds the outer gemm's right side) cannot stay in registers either:
+                # Hopper WGMMA reads B only from shared memory (gemm.cc:436-437, as in the
+                # two-fragment case above), and TileLang fails with a Fragment layout
+                # error. Stage it. A computed A read untransposed (attention's P in
+                # ``P @ V``) is left in registers, which WGMMA allows.
+                if input_tinfos[1] == "r" and isinstance(
+                    node.inputs[1].src_node, (ComputeOpNode, GraphNode)
+                ):
+                    node.stage_fragment_operands_in_shared = tuple(
+                        sorted(set(node.stage_fragment_operands_in_shared) | {1})
+                    )
                 # An input held in registers for this gemm takes the gemm's operand layout;
                 # a row sum of it (``sum_D(dO * o)`` next to ``dO @ v^T``) must then reduce
                 # over that layout, which TileLang's ReduceOp cannot always lower
