@@ -33,8 +33,8 @@ CASES = {
     "mla_prefill_bhsd": (g.mla_prefill_bhsd_graph, (1, 128, 4096, 4096, 192, 128), 13, {}),
     "mqa_bhsd": (g.mqa_bhsd_graph, (1, 32, 1, 4096, 4096, 64), 16, {}),
     # Fused RMSNorm-into-GQA attention (dims of demo/qknorm.py) only tiles validly at the
-    # full sequence length and under forced fusion; the few survivors rank near the top.
-    "qknorm": (g.qknorm_graph, (1, 64, 8, 4096, 4096, 128), 1, {"topk": 32, "force_fusion": True}),
+    # full sequence length; the few survivors rank near the top.
+    "qknorm": (g.qknorm_graph, (1, 64, 8, 4096, 4096, 128), 1, {"topk": 32}),
     "rmsnorm_matmul": (g.rmsnorm_matmul_graph, (4096, 6144, 4096), 25, {}),
     "rmsnorm_matmul_split_combine": (g.rmsnorm_matmul_split_combine_graph, (4, 1024, 6144, 4096), 1, {}),
     "rmsnorm_matmul_split_partial": (g.rmsnorm_matmul_split_partial_graph, (4, 1024, 6144, 1024), 1, {}),

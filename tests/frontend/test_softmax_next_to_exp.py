@@ -24,7 +24,7 @@ import cleave.lang as cl
 from cleave import pipeline as P
 from cleave.frontend import trace
 from cleave.ir.ops import Exp
-from cleave.pipeline.plans import EVERY_CONFLICT_CARRIED, ROW_LIMIT, NO_TILING, lower
+from cleave.pipeline.plans import NO_TILING, lower
 from cleave.runtime.inputs import adversarial_cases, softmax_axis, why_not_adversarial
 from cleave.runtime.validate import Tolerance, compare_outputs
 from tests._lowering import run_lowered
@@ -123,8 +123,11 @@ def test_search_where_a_softmax_next_to_an_exp_of_its_logits_has_plans():
     softmax, and a softmax that is returned is served while its row is in one tile: its
     exp is read by the division, outside the loop of the row sum, so every tiling that
     loops the row is refused, and the reason says so."""
-    outside = re.compile(r"exp_\d+ is computed per iteration of GraphNode_\w+ but also read "
-                         r"by (div|mul)_\d+ outside it")
+    # The tile maps say it, before anything is built: the reader outside the loop asks for
+    # the exp of the whole row, the row sum for a slice of it. (It was ``apply_tiling``'s
+    # "exp_N is computed per iteration of GraphNode_... but also read by div_N outside it".)
+    outside = re.compile(r"exp_\d+ is needed whole \(N along its dim N\) and N per iteration "
+                         r"by reduction_\w+")
     # softmax + exp: whole rows in every tile; 4096 columns have a plan, 8192 have none: the
     # one tiling that holds a row of 8192 in one block holds one row, which no kernel has
     plans = _plans(softmax_plus_exp, 64, 4096)
@@ -150,14 +153,12 @@ def test_search_where_a_softmax_next_to_an_exp_of_its_logits_has_plans():
         plans = _plans(dual_softmax, rows, cols)
         assert len(plans) >= 1 and _output_tiles(plans) == {(rows, cols)}, plans.summary()
     # ... and none at 64 x 256: every tiling that loops a row or a column is refused, and
-    # the policy makes no other (where it makes none at all, the reason says the conflicts
-    # are carried: the row limit is not what stopped it)
+    # the policy makes no other (where it makes none at all, the refusal is NO_TILING alone:
+    # no conflict is blamed for it)
     plans = _plans(dual_softmax, 64, 256)
     assert len(plans) == 0, plans.summary()
     reasons = _reasons(plans)
-    assert all(ROW_LIMIT not in reason and (
-        outside.search(reason) or reason == f"{NO_TILING}; {EVERY_CONFLICT_CARRIED}")
-        for reason in reasons), reasons
+    assert all(outside.search(reason) or reason == NO_TILING for reason in reasons), reasons
 
 
 def test_search_every_graph_of_two_softmaxes_has_its_whole_tile_plan():
@@ -171,7 +172,9 @@ def test_search_every_graph_of_two_softmaxes_has_its_whole_tile_plan():
     prog = trace(dual_softmax, dict(R=16, C=32), cl.f16)
     graphs = P.superoptimize(prog, SEARCH)
     plans = P.schedule(graphs, P.ScheduleConfig(topk=100000))
-    assert (len(graphs), len(plans), len(plans.refused)) == (12, 33, 0), plans.summary()
+    # (33 plans before the steps algorithm held each max to its extent: 21 of them stepped
+    # the column max alone, 2, 4 or 8 rows at a time, ahead of readers of the whole column.)
+    assert (len(graphs), len(plans), len(plans.refused)) == (12, 12, 0), plans.summary()
 
     def whole(plan):
         return list(plan.tile.output_tile) == [16, 32] and all(

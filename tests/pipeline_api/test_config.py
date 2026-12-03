@@ -44,7 +44,7 @@ def test_config_normalization_and_replace():
     sc = ScheduleConfig(split_k=[8, "16"])
     assert sc.split_k == (8, 16) and sc.replace(topk=5).topk == 5 and sc.topk == 1000
     with pytest.raises(SpecError):
-        ScheduleConfig(fusion="maybe")
+        ScheduleConfig(topk=0)
     with pytest.raises(SpecError):
         SuperoptConfig(max_ops=0)
     assert EvalConfig().max_parallel == 8

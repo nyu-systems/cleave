@@ -1,4 +1,4 @@
-"""What the codegen refuses about unassembled update rules and rolling state (CPU).
+"""What the codegen refuses about unfinished repairs and rolling state (CPU).
 
 One hand-built rolling tier (``tests/graph/_rolling_tier.py``) that passes, and one mutation
 of it per rule. Each mutation would otherwise emit a kernel that compiles and computes
@@ -15,7 +15,7 @@ from cleave.codegen import TilelangCodeGen
 from cleave.ir.graph import Iterator
 from cleave.ir.graph_utils import edit_graph
 from cleave.ir.ops import Copy, wire_input
-from cleave.ir.update_rule import Streaming
+from cleave.ir.update_rule import Repair, rescaled
 from cleave.schedule.tiling import rebase_reduction_axis
 
 from tests.graph._rolling_tier import KV, ROWS, STEP, build_rolling_tier, schedule_rolling_tier
@@ -42,18 +42,32 @@ def test_the_unmodified_tier_is_accepted():
     assert "ukernel_rescale_1dims_rr" in TilelangCodeGen().gen(_tier().main)
 
 
-# a recorded max that was not assembled --------------------------------------------------
-def test_a_carried_max_whose_update_rule_is_still_on_it_is_refused():
-    """The loop carries the max (an accumulator of its tier): a ``Streaming`` record still
-    on it means the assembly did not run, and the sums next to it would be relative to the
-    max of one slice. (Where the max's dim is whole in its tile the flat graph's max is
-    right as it stands: ``tests/update/test_streamed_attention.py``.)"""
+# a repair that was not finished ----------------------------------------------------------
+def test_a_carried_max_whose_repair_is_still_on_it_is_refused():
+    """The loop carries the max (an accumulator of its tier): a ``Repair`` still on it means
+    the assembly did not run, and the sums next to it would be relative to the max of one
+    slice. (Where the max's dim is whole in its tile the flat graph's max is right as it
+    stands: ``tests/update/test_repaired_attention.py``.)"""
     t = _tier()
-    t.m.streaming = Streaming(("rowsum_0", "psum_0"),
-                              (("rowsum_0", FACTOR), ("psum_0", FACTOR)), "a key")
-    _refused(t, "'exp_0_max' has an update rule that was not assembled; emitting it as a "
+    t.m.repair = Repair("exp_0_max", ("rowsum_0", "psum_0"), (
+        ("exp_0_max", ("max", "a", "r")),
+        ("rowsum_0", rescaled(FACTOR)), ("psum_0", rescaled(FACTOR))), "a key")
+    _refused(t, "'exp_0_max' has a repair that was not assembled; emitting it as a "
                 "plain reduction would reduce one slice")
-    t.m.streaming = None  # consumed, as ``streaming.assemble`` leaves it
+    t.m.repair = None  # consumed, as ``repair.assemble`` leaves it
+    assert "ukernel_rescale_1dims_rr" in TilelangCodeGen().gen(t.main)
+
+
+def test_a_loop_whose_state_is_still_written_out_is_refused():
+    """The assembly writes the state of a repaired loop out (``Graph.feedback``: ``X_new ->
+    X_prev``) and ``schedule_kernel`` folds it into the buffers of its accumulators. A tier
+    that still has the table was not folded: no emitter hands one iteration's ``X_new`` to
+    the next one's ``X_prev``."""
+    t = _tier()
+    t.inner.feedback[t.m] = t.m_prev
+    _refused(t, r"the state \['exp_0_max'\] of this loop is still explicit; `schedule_kernel` "
+                "folds it in place before code generation")
+    t.inner.feedback.clear()  # folded, as ``repair.fuse_loop_state`` leaves it
     assert "ukernel_rescale_1dims_rr" in TilelangCodeGen().gen(t.main)
 
 

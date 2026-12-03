@@ -24,6 +24,16 @@ class TileDict:
     # define the launch tile and accumulate over the CTA's loop; an "inter" output's tile
     # follows the loop variable and is summed across CTAs. Empty: every output is intra.
     accumulation: Dict = field(default_factory=dict)
+    # The conflicts of the tile maps this tiling was proposed with (``schedule.conflicts.
+    # TileConflict``): a reduction held whole against a loop that walks its dim. The steps
+    # above are the repaired ones (the bigger tile restricted to the loop's step);
+    # ``carried`` is ``{that reduction: the loops it steps with}`` (keyed by Node),
+    # ``repairs`` ``{its name: ir.update_rule.Repair}`` once the second pass found one, and
+    # ``unresolved`` why the maps still disagree after the restriction ("" = they agree).
+    conflicts: tuple = ()
+    carried: Dict = field(default_factory=dict)
+    repairs: Dict = field(default_factory=dict)
+    unresolved: str = ""
 
     # analysis
     traffic: int = -1

@@ -306,7 +306,7 @@
    "dtype": "float16",
    "rel": 0.0011648223735392094,
    "seeds": 3,
-   "validated": 48
+   "validated": 96
   }
  ],
  "demo:staged": [
@@ -316,7 +316,7 @@
    "dtype": "float16",
    "rel": 0.0011648223735392094,
    "seeds": 3,
-   "validated": 24
+   "validated": 48
   }
  ],
  "demo:swiglu": [
@@ -582,7 +582,7 @@
    "dtype": "float16",
    "rel": 0.000965250947047025,
    "seeds": 3,
-   "validated": 1389
+   "validated": 507
   }
  ],
  "test:exact_attention": [
@@ -998,7 +998,17 @@
    "dtype": "float16",
    "rel": 0.0012861735885962844,
    "seeds": 3,
-   "validated": 96
+   "validated": 60
+  }
+ ],
+ "test:rms_normalized": [
+  {
+   "abs": 0.03125,
+   "absolute": false,
+   "dtype": "float16",
+   "rel": 0.0009587727836333215,
+   "seeds": 3,
+   "validated": 39
   }
  ],
  "test:rmsnorm_matmul_graph": [
@@ -1066,7 +1076,7 @@
    "dtype": "float16",
    "rel": 0.0001559575757710263,
    "seeds": 3,
-   "validated": 675
+   "validated": 171
   }
  ],
  "test:softmax_first_axis": [
@@ -1076,7 +1086,7 @@
    "dtype": "float16",
    "rel": 0.0001401345361955464,
    "seeds": 3,
-   "validated": 2457
+   "validated": 1302
   }
  ],
  "test:softmax_mid": [
@@ -1086,7 +1096,7 @@
    "dtype": "float16",
    "rel": 0.0004273504309821874,
    "seeds": 3,
-   "validated": 675
+   "validated": 255
   }
  ],
  "test:softmax_plus_exp": [

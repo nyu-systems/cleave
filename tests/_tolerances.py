@@ -97,6 +97,9 @@ TOLERANCES = {
     # sum and repairs the row sum and the value matmul (tests/pipeline_api/
     # test_carried_sum_gpu.py)
     "sum_shifted": Tolerance(rtol=5e-3),
+    # an RMS norm with its eps in front of the contraction over its dim, every plan: the
+    # loop carries the sum of squares with the eps in it and repairs the product (same file)
+    "rms_normalized": Tolerance(rtol=5e-3),
     # ---- traced programs of tests/graph/apply_tiling
     # two reductions that share nothing, every tiling whose two steps agree
     # (test_unrelated_reductions.py): two outputs, and the two products added
@@ -109,7 +112,7 @@ TOLERANCES = {
     # rows divided by the root of their looped sum of squares, every tiling that is built
     # (test_broadcast_over_input.py)
     "l2_normalize": Tolerance(rtol=5e-3),
-    # the softmax with its max in the flat graph, carried by the loop (test_streaming_gpu.py):
+    # the softmax with its max in the flat graph, carried by the loop (test_carried_loop_gpu.py):
     # of an fp16 input, then the value matmul, in the flash form
     "flash_rows": Tolerance(rtol=5e-3),
     # ... and over the first non-batch axis, sum(softmax(x, 1) * y, 1): every plan

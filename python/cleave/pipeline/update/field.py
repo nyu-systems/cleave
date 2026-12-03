@@ -26,6 +26,14 @@ as the value reads it: operand by operand, over a reduction or a contraction).
 An op without semantics here (one the first pass does not fingerprint either) raises
 :class:`NoField`; the caller has no test then. ``tests/update/test_field.py`` holds the
 evaluator to the native fingerprint (``CyKNGraph.output_fingerprints``) op by op.
+
+The hash makes the max of a slice no function of the maxes of its parts: it answers "are
+these two graphs the same?", not "how does a max grow?". For the second question
+(:func:`values` with ``ordered``) a max is modeled by its laws instead, the way ``exp`` is
+modeled as a homomorphism: a fixed pseudo-random total order on ``Z_PQ`` (``RANK``), under
+which :func:`maximum` picks the operand of larger rank and :func:`ordered_max` the element
+of largest rank of a slice. That is associative, commutative and idempotent, with identity
+``BOTTOM``, and nothing else (no ``max(x + c) = max(x) + c``).
 """
 
 from __future__ import annotations
@@ -138,6 +146,37 @@ def reduce_max(x, axis: int):
     for k in range(x.shape[-1]):
         h = _rand(h ^ x[..., k])
     return h % PQ
+
+
+# ------------------------------------------------------------------- a max with its laws
+#
+# ``BOTTOM`` is the element every other one is above: the identity of the ordered max. It
+# is the field encoding of the float a carried max starts at (``scalar(NEG_FLT_MAX)``), so
+# the start state of a loop is a field element like any other and arithmetic on it needs no
+# special case.
+
+BOTTOM = scalar(-3.4028234663852886e38)
+
+
+def _order():
+    h = _rand(torch.arange(PQ, dtype=torch.int64) ^ 0x6D6178).tolist()
+    order = sorted(range(PQ), key=lambda v: (v != BOTTOM, h[v], v))
+    rank = torch.empty(PQ, dtype=torch.int64)
+    rank[torch.tensor(order)] = torch.arange(PQ, dtype=torch.int64)
+    return rank, torch.tensor(order, dtype=torch.int64)
+
+
+RANK, UNRANK = _order()  # element -> rank, rank -> element (a bijection: no ties)
+
+
+def maximum(x, y):
+    """The operand of larger rank."""
+    return UNRANK[torch.maximum(RANK[x % PQ], RANK[y % PQ])]
+
+
+def ordered_max(x, axis: int):
+    """The element of largest rank over ``axis``."""
+    return UNRANK[RANK[x % PQ].amax(dim=axis)]
 
 
 def native_inputs(shapes) -> list:
@@ -279,13 +318,40 @@ def semantics(node):
     return _SEMANTICS.get(type(node))
 
 
-def _zeros(node, args, zs):
+def _ordered():
+    from ...ir.ops import ReduceMax
+
+    return {ReduceMax: lambda node, args: ordered_max(args[0], node.axis)}
+
+
+_ORDERED: dict = {}
+
+
+def ordered_semantics(node):
+    """The law-based semantics of ``node``'s exact class (module docstring), or None for a
+    class whose field semantics already is a function of its parts."""
+    if not _ORDERED:
+        _ORDERED.update(_ordered())
+    return _ORDERED.get(type(node))
+
+
+def has_ordered(graph) -> bool:
+    """Whether :func:`values` gives ``graph`` other values with ``ordered``."""
+    return any(ordered_semantics(n) is not None for n in graph.nodes)
+
+
+def _zeros(node, args, zs, ordered=False):
     """The zero-divisor bits of ``node``'s value (``args`` its operands' values, ``zs``
     their bits): the operands' as the value reads them, and its own division's."""
     from ...ir.ops import (Add, Div, Matmul, Mul, PermuteView, ReduceMax, ReduceSum, RSqrt,
                            SplitView, Sub)
 
     cls = type(node)
+    if ordered and ordered_semantics(node) is not None:
+        # The order is on the whole element: an operand that tests nothing in one residue
+        # can change which element is picked, in both.
+        z = or_bits(zs[0], node.axis)
+        return torch.where(z != 0, torch.full_like(z, 3), z)
     if cls in (ReduceSum, ReduceMax):
         return or_bits(zs[0], node.axis)
     if cls is Matmul:
@@ -301,14 +367,14 @@ def _zeros(node, args, zs):
     return zs[0]  # elementwise: exp, sqrt, silu, copies
 
 
-def values(graph, inputs, given=None, given_zeros=None, with_zeros=False):
+def values(graph, inputs, given=None, given_zeros=None, with_zeros=False, ordered=False):
     """``({node name: value}, outputs)`` of ``graph`` in the field for ``inputs`` (one
     int64 tensor per placeholder, ``placeholder`` order): the counterpart of
     ``runtime.reference.values``. ``given`` (``{node name: tensor}``) supplies the value of
     the named compute nodes instead of evaluating them (``given_zeros`` their zero-divisor
     bits; none where it does not say). ``with_zeros``: a third result, ``{node name: bits}``
-    (:func:`zero_bits`, module docstring). :class:`NoField` for a node the field gives no
-    meaning."""
+    (:func:`zero_bits`, module docstring). ``ordered``: a max by its laws instead of the
+    hash (module docstring). :class:`NoField` for a node the field gives no meaning."""
     from ...ir.graph import OutputNode, PlaceHolderNode
     from ...ir.graph_utils import find_topo_sort
 
@@ -331,7 +397,7 @@ def values(graph, inputs, given=None, given_zeros=None, with_zeros=False):
             value = env[(node, 0)] = given[node.name]
             zeros[(node, 0)] = given_zeros.get(node.name, torch.zeros_like(value))
             continue
-        fn = semantics(node)
+        fn = (ordered_semantics(node) if ordered else None) or semantics(node)
         if fn is None:
             raise NoField(f"{node.name} ({type(node).__name__}) has no field semantics")
         edges = sorted(node.inputs, key=lambda e: e.dst_id)
@@ -339,7 +405,8 @@ def values(graph, inputs, given=None, given_zeros=None, with_zeros=False):
         env[(node, 0)] = fn(node, args)
         if with_zeros:
             zs = [zeros[(e.src_node, e.src_id)] for e in edges]
-            zeros[(node, 0)] = _zeros(node, args, zs).expand(env[(node, 0)].shape).contiguous()
+            zeros[(node, 0)] = _zeros(node, args, zs, ordered).expand(
+                env[(node, 0)].shape).contiguous()
     named = {node.name: value for (node, _), value in env.items()}
     if with_zeros:
         return named, outputs, {node.name: z for (node, _), z in zeros.items()}

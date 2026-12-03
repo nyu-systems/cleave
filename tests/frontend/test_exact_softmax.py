@@ -220,13 +220,20 @@ def test_search_max_written_by_hand_keeps_its_max():
     assert len(graphs) >= 1 and all({"max", "sub"} <= set(g.ops) for g in graphs)
 
 
+# Why the traced order of attention has no tiling at 4096 keys: every tiling loops under the
+# max, whose conflict has no repair (no update of the value matmul, which reads the finished
+# row sum), and each is rejected with that reason. (It was the row limit of a max held whole,
+# followed by "it is not carried across a loop: " and the same reason.)
+NOT_CARRIED = (r"no tiling candidates \((\d+) rejected: \1x reduce_max_\w+: no update of mma_\w+ "
+               r"within \d+ ops reproduces the flat graph on its prefixes\)")
+
+
 def test_search_a_max_written_by_hand_is_carried_across_a_loop(tmp_path, monkeypatch):
     """A max written by hand is the max of ``cl.softmax``: at S_KV = 4096 the flash form the
     search finds carries it across the loop over the keys, and the traced order, whose value
     matmul reads the finished row sum, says why it has no tiling."""
-    from cleave.pipeline.plans import ROW_LIMIT
     from cleave.schedule import apply_tiling
-    from cleave.schedule.streaming import sites
+    from cleave.schedule.repair import sites
 
     monkeypatch.setenv("CLEAVE_CACHE_ROOT", str(tmp_path))
     shapes = dict(H=32, SQ=64, SKV=4096, D=64)
@@ -237,8 +244,7 @@ def test_search_a_max_written_by_hand_is_carried_across_a_loop(tmp_path, monkeyp
     assert len(plans) == 2 and all(sites(apply_tiling(p.tile)) for p in plans)
     assert {p.graph.summary() for p in plans} == {"solo matmul>div>max>sub>exp>sum>matmul>div"}
     (refusal,) = plans.refused
-    assert str(refusal.error).startswith(f"{ROW_LIMIT}; it is not carried across a loop: ")
-    assert ": no update of mma_" in str(refusal.error)
+    assert re.fullmatch(NOT_CARRIED, str(refusal.error)), str(refusal.error)
 
 
 def attention_weights(q: cl.Tensor["H", "SQ", "D"], k: cl.Tensor["H", "SKV", "D"]):
@@ -258,7 +264,6 @@ def test_search_a_returned_softmax_is_not_promised_a_row_of_any_length(tmp_path,
     program) it has no plan, the refusal names that reason, and ``compile`` ends on that
     report."""
     from cleave.core.errors import CleaveError
-    from cleave.pipeline.plans import ROW_LIMIT
 
     monkeypatch.setenv("CLEAVE_CACHE_ROOT", str(tmp_path))
     shapes = dict(H=32, SQ=64, SKV=4096, D=64)
@@ -268,13 +273,15 @@ def test_search_a_returned_softmax_is_not_promised_a_row_of_any_length(tmp_path,
     plans = P.schedule(P.superoptimize(exact, P.SuperoptConfig(cache=False)),
                        P.ScheduleConfig(topk=2))
     assert not plans and plans.refused
-    assert len(ROW_LIMIT) <= 160  # a refusal's reason is one line of that many characters
-    assert "cl.softmax" not in ROW_LIMIT and "a row of any length" not in ROW_LIMIT
-    outside = (r"exp_\d+ is computed per iteration of GraphNode_\w+ but also read by div_\d+ "
-               r"outside it")
+    # The reason, as the tile maps of a tiling say it (the division asks for the exp of the
+    # whole row, the row sum for a slice of it) or, for a tiling whose maps do not show it,
+    # as ``apply_tiling`` says it.
+    outside = (r"exp_\d+ is (needed whole \(N along its dim N\) and N per iteration by "
+               r"reduction_\w+|computed per iteration of GraphNode_\w+ but also read by div_\d+ "
+               r"outside it)")
     for refusal in plans.refused:
         text = str(refusal.error)
-        assert text.startswith("no tiling candidates (") and ROW_LIMIT not in text, text
+        assert text.startswith("no tiling candidates ("), text
         assert re.search(outside, text), text
     with pytest.raises(CleaveError) as e:
         P.compile(attention_weights_by_hand, shapes=shapes, dtype=cl.f16, split=False,
@@ -286,9 +293,8 @@ def test_search_a_returned_softmax_is_not_promised_a_row_of_any_length(tmp_path,
 def test_search_long_rows_schedule_with_rolling_plans(tmp_path, monkeypatch):
     """The same attention through ``cl.softmax``: S_KV = 4096 schedules, and every plan
     carries the max over the loop that tiles the keys (the online softmax)."""
-    from cleave.pipeline.plans import ROW_LIMIT
     from cleave.schedule import apply_tiling
-    from cleave.schedule.streaming import sites
+    from cleave.schedule.repair import sites
 
     monkeypatch.setenv("CLEAVE_CACHE_ROOT", str(tmp_path))
     shapes = dict(H=32, SQ=64, SKV=4096, D=64)
@@ -305,7 +311,7 @@ def test_search_long_rows_schedule_with_rolling_plans(tmp_path, monkeypatch):
     (flash,) = {p.graph.summary() for p in plans}
     assert flash == "solo matmul>div>max>sub>exp>sum>matmul>div"
     ((variant, text),) = [(r.variant, str(r.error)) for r in plans.refused]
-    assert variant == "solo" and text.startswith(f"{ROW_LIMIT}; it is not carried across ")
+    assert variant == "solo" and re.fullmatch(NOT_CARRIED, text), text
 
 
 # ------------------------------------------------------------------ GPU
@@ -489,7 +495,7 @@ def test_gpu_exact_softmax_wide_values_are_rescaled_every_iteration_and_validate
     _gpu()
     from cleave.runtime.inputs import ADVERSARIAL
     from cleave.schedule import apply_tiling
-    from cleave.schedule.streaming import sites
+    from cleave.schedule.repair import sites
 
     shapes = dict(H=8, SQ=64, SKV=1024, D=64, DV=512)
     prog = trace(wide_value_attention, shapes, cl.f16)
@@ -551,10 +557,10 @@ def test_gpu_unstabilized_kernel_fails_against_the_exact_reference(cache_root):
     reference, which is finite at x100. Each such kernel passes on normal inputs and is
     rejected at x100 for the NaN it returns, against a reference that has none.
 
-    (The twin has no max, so no accept filter: its top tilings loop the row sum while the
-    division outside the loop reads the exp, which ``apply_tiling`` refuses with its typed
-    reason. The filter here keeps what the build schedules, as ``streaming_accept`` does for
-    the exact graph.)"""
+    (The twin has no max, so nothing of it is held whole and the pipeline's search asks
+    nothing about its tilings: its top tilings loop the row sum while the division outside
+    the loop reads the exp, which ``apply_tiling`` refuses with its typed reason. The filter
+    here keeps what the build schedules, as ``plans._search`` does for the exact graph.)"""
     _gpu()
     from cleave.core.errors import ScheduleRejected
     from cleave.pipeline.plans import lower

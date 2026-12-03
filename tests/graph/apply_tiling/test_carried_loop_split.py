@@ -3,8 +3,9 @@
 ``pipeline.plans.state_pair`` builds a split of the flash graph from its loop state: a
 partial that returns each split's accumulators and its own max, and a combine that takes
 the max over the splits and repairs each partial by the found rule. Both are flat graphs
-with a max in front of their sums and each carries the record derived for it, so
-``apply_tiling`` serves both with the one assembly every streaming obstacle goes through.
+with a max in front of their sums: a tiling of either that loops under that max has a
+conflict, the second pass finds its repair (``plans.repair_of``), and ``apply_tiling``
+builds both with the one assembly every repaired loop goes through.
 Pinned here is what it builds for them over every tiling of the GQA pair (32 query heads
 over 8 kv heads, 64 queries, 4 splits of 64 keys):
 
@@ -38,14 +39,17 @@ from cleave.frontend import trace
 from cleave.ir.graph import AccumEdge
 from cleave.ir.graph_utils import graph_tiers
 from cleave.ir.ops import NEG_FLT_MAX, ReduceMax
-from cleave.pipeline.plans import lower
+from cleave.ir.update_rule import Repair
+from cleave.pipeline.plans import _search, lower, repair_of
 from cleave.runtime.compile import build_candidate
 from cleave.runtime.reference import output_order
 from cleave.schedule import apply_tiling, search_tiling
-from cleave.schedule.streaming import _reason_key, sites, streaming_accept
+from cleave.schedule.repair import reason_key, sites
+from cleave.schedule.search import probe_conflicts
+from cleave.schedule.tiling import schedule_kernel
 
 from tests._lowering import lower_to_cuda
-from tests.graph.apply_tiling.test_streaming import _calls, _find, _macro_calls, _steps
+from tests.graph.apply_tiling.test_carried_loop import _calls, _find, _macro_calls, _steps
 
 SHAPES = dict(HQ=32, HKV=8, SQ=64, SKV=256, D=64)
 FACTOR = 4
@@ -68,15 +72,44 @@ def pair():
     return lower(graph, FACTOR)
 
 
+def _repair(ir) -> Repair:
+    """The repair the second pass finds for the one conflict of ``ir`` (the tiling its
+    search starts from loops under the max)."""
+    (conflict,) = probe_conflicts(ir)
+    found = repair_of(ir, conflict)
+    assert isinstance(found, Repair), found
+    return found
+
+
 def _tilings(ir):
-    """``(candidate, tiled graph | refusal)`` for every tiling the policy proposes."""
+    """``(candidate, scheduled graph | refusal)`` for every tiling the policy proposes, each
+    conflict with the repair the second pass finds for it and the loop state folded in
+    place, as the build schedules it (``schedule_kernel``)."""
+
+    def repair(cand) -> bool:
+        assert not cand.unresolved, cand.unresolved  # every conflict of the pair is carried
+        cand.repairs = {c.full: repair_of(ir, c) for c in cand.conflicts}
+        assert all(isinstance(found, Repair) for found in cand.repairs.values()), cand.repairs
+        return True
+
     out = []
-    for cand in search_tiling(ir, topk=1000):
+    for cand in search_tiling(ir, topk=1000, repair=repair):
         try:
-            out.append((cand, apply_tiling(cand)))
+            out.append((cand, schedule_kernel(cand)))
         except ScheduleRejected as refusal:
             out.append((cand, refusal))
     return out
+
+
+def _key(cand):
+    return tuple(cand.output_tile), cand.n_threads, tuple(sorted(_steps(cand).items()))
+
+
+def _kept(ir):
+    """``(keys of the tilings the pipeline's search keeps, the reasons of the others)``."""
+    rejected = Counter()
+    kept = {_key(c) for c in _search(ir, 1000, None, rejected)}
+    return kept, rejected
 
 
 def _loop_kinds(code):
@@ -101,15 +134,18 @@ def _statements(code, macro):
 def test_search_every_partial_tiling_serves_the_max_it_returns(pair):
     partial, _ = pair
     (m,) = [n for n in partial.nodes if type(n) is ReduceMax]
-    record = m.streaming
+    given = _repair(partial)
+    assert given.full == m.name
     tilings = _tilings(partial)
     # (64 query rows have no 256-thread tiling: the value matmul would read 8 rows a warp
     # of the exp's registers, TCPolicy._register_operand_layout_conflict)
     assert len(tilings) == 8 and not [t for _, t in tilings if isinstance(t, ScheduleRejected)]
-    accept = streaming_accept(partial)
+    kept, rejected = _kept(partial)
+    assert len(kept) == 8 and not rejected
     cases = Counter()
     for cand, tiled in tilings:
-        assert accept(cand)
+        assert _key(cand) in kept
+        assert bool(cand.conflicts) == bool(sites(tiled))
         found = sites(tiled)
         tier, owner, mt = _find(tiled, m.name)
         names = [n.name for t, _ in graph_tiers(tiled) for n in t.nodes]
@@ -125,11 +161,14 @@ def test_search_every_partial_tiling_serves_the_max_it_returns(pair):
             assert site.tier == owner.name and owner.name == "GraphNode_reduction_3_10"
             # the carried max: an accumulator of the loop that steps the keys, behind the
             # two sums it repairs, read by the output through that loop
-            assert sorted(n.name for n in tier.accum_nodes[:2]) == sorted(record.loops)
+            assert sorted(n.name for n in tier.accum_nodes[:2]) == sorted(given.loops)
             assert tier.accum_nodes[2] is mt and mt.accum_init == NEG_FLT_MAX
             assert [n.name for n in tier.lag_nodes] == [f"{m.name}_prev"]
-            assert sorted(a.name for a in tier.accum_scale) == sorted(record.loops)
+            assert sorted(a.name for a in tier.accum_scale) == sorted(given.loops)
             assert isinstance(edge, AccumEdge) and edge.accum_node is mt
+            # (written out, what leaves the loop for that output is the max's new value)
+            (out,) = [o for o in output_order(apply_tiling(cand)) if o.boundary.role == "shift"]
+            assert out.inputs[0].accum_node.name == f"{m.name}_new"
             assert layouts == SPLIT_FIRST and tier.loop_kind == "pipelined"
             assert _loop_kinds(code) == ["Pipelined"]
             assert f"T.fill(t_{m.name}, {FILL})" in code
@@ -185,9 +224,9 @@ def test_search_the_looped_partial_emits_the_loop_of_an_attention_kernel(pair):
 def test_search_the_combine_carries_the_max_over_the_splits_in_a_plain_loop(pair):
     _, combine = pair
     (m,) = [n for n in combine.nodes if type(n) is ReduceMax]
-    assert m.name == "state_max" and m.streaming is not None
-    loops = m.streaming.loops  # the combined sums
-    accept = streaming_accept(combine)
+    assert m.name == "state_max" and _repair(combine).full == m.name
+    loops = _repair(combine).loops  # the combined sums
+    kept, rejected = _kept(combine)
     cases, refused = Counter(), Counter()
     for cand, tiled in _tilings(combine):
         # the max over the splits steps with the two sums it repairs
@@ -195,15 +234,13 @@ def test_search_the_combine_carries_the_max_over_the_splits_in_a_plain_loop(pair
         assert len(steps) == 1 and set(_steps(cand)) == {m.name, *loops}
         (step,) = steps
         rows = list(cand.output_tile)[1]
-        if isinstance(tiled, ScheduleRejected):
-            assert not accept(cand)
-            refused[_reason_key(tiled)] += 1
-            assert step == 1 or rows == 1, (cand.output_tile, step)
-            continue
-        if not accept(cand):  # built, and refused by the build after it
+        # the pipeline's search keeps a tiling iff the build schedules it
+        assert (_key(cand) in kept) == (not isinstance(tiled, ScheduleRejected))
+        if isinstance(tiled, ScheduleRejected):  # by the assembly, or by the build after it
             with pytest.raises(ScheduleRejected) as info:
                 build_candidate(cand)
-            refused[_reason_key(info.value)] += 1
+            assert reason_key(info.value) == reason_key(tiled)
+            refused[reason_key(tiled)] += 1
             assert step == 1 or rows == 1, (cand.output_tile, step)
             continue
         assert rows > 1
@@ -226,7 +263,7 @@ def test_search_the_combine_carries_the_max_over_the_splits_in_a_plain_loop(pair
             assert step == FACTOR and _find(tiled, m.name)[1] is None  # in the block's tier
             assert _loop_kinds(code) == [] and FILL not in code
     assert cases == {"looped": 6, "one tile": 6}
-    assert refused == {
+    assert refused == rejected == {
         "state_max: one element of the reduced dim per iteration; the tile would lose that "
         "axis": 7,
         "state_max: its tile (N,) holds a single row": 1,

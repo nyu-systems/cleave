@@ -8,7 +8,6 @@ nothing about the search changes; the derivation happens where the inputs are dr
 
 import pytest
 
-import cleave.lang as cl
 from cleave import pipeline as P
 from cleave.core.errors import NonFiniteOutput
 from cleave.pipeline.build import derive_for

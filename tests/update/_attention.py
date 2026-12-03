@@ -60,9 +60,8 @@ def flash_by_hand(q: cl.Tensor["H", "SQ", "D"], k: cl.Tensor["H", "SKV", "D"],
 
 
 def lowered(fn, shapes, dtype=cl.f16):
-    """The identity (un-searched) graph of ``fn``, lowered to IR without the derivation
-    ``plans.lower`` adds (no record, no refusal list): the tests put a record by hand
-    (``record_by_hand``) where they want one."""
+    """The identity (un-searched) graph of ``fn``, lowered to IR: the tests give its
+    tilings a repair by hand (``repair_by_hand``) where they want one."""
     from cleave.pipeline.plans import _lower_structure
     from cleave.pipeline.superopt import GraphSet
 
@@ -76,18 +75,14 @@ def node_of(ir, cls, nth: int = 0):
     return [n for n in ir.nodes if type(n) is cls][nth]
 
 
-def record_by_hand(ir, factor=FACTOR):
-    """A ``Streaming`` record for the (one) reduction conflict of ``ir``, written by hand
-    with the same ``factor`` for every accumulator and the key of ``ir`` itself: what
-    ``pipeline.plans.lower`` writes after the search, for the tests of the hooks that only
-    read it. Returns ``(full-extent node, record)``; the record is on the node."""
-    from cleave.ir.update_rule import Streaming, loop_key
-    from cleave.schedule.streaming import obstacles
-    from cleave.schedule.tiling import reduction_ancestors, scheduled_reductions
+def repair_by_hand(ir, factor=FACTOR):
+    """``(full-extent node, Repair)`` for the (one) conflict of ``ir``, written by hand with
+    the same ``factor`` for every loop and the key of ``ir`` itself: what ``pipeline.plans``
+    gives a tiling after the search, for the tests of what only reads it. ``ir.hand`` names
+    the factor, so ``tests._explicit_softmax.candidates(ir)`` searches with this repair."""
+    from tests._explicit_softmax import conflicts_of, hand_repair
 
-    nodes, red = scheduled_reductions(ir)
-    (obstacle,) = obstacles(nodes, red, reduction_ancestors(nodes))
-    full = next(n for n in ir.nodes if n.name == obstacle.full)
-    full.streaming = Streaming(obstacle.loops, tuple((a, factor) for a in obstacle.loops),
-                               loop_key(ir, obstacle.full, obstacle.loops))
-    return full, full.streaming
+    (conflict,) = conflicts_of(ir)
+    ir.hand = {conflict.full: factor}
+    full = next(n for n in ir.nodes if n.name == conflict.full)
+    return full, hand_repair(ir, conflict, factor)

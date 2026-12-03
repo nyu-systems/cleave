@@ -61,7 +61,7 @@ CHILD = textwrap.dedent("""
 CASES = {
     "matmul": ("matmul", [], 13, 3, 1),
     "matmul-split-K": ("matmul", ["--split", "K"], 13, 1352, 2),
-    "rmsnorm_matmul": ("rmsnorm_matmul", [], 13, 9851, 2),
+    "rmsnorm_matmul": ("rmsnorm_matmul", [], 13, 4471, 2),
     "swiglu": ("swiglu", [], 13, 3818, 1),
     "lora": ("lora", [], 13, 4150, 4),
     "matmul_rowsum": ("matmul_rowsum", [], 13, 2717, 4),

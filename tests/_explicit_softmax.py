@@ -1,17 +1,19 @@
-"""Softmax programs written with their max, and the streaming records the assembly tests use (CPU).
+"""Softmax programs written with their max, and the repairs the tiling tests use (CPU).
 
 The flat graph keeps the stable softmax as it is written, ``exp(x - max(x)) / sum(...)``:
 the max is an ordinary reduction. The programs here write it out (``cl.max``, ``cl.exp``,
-``cl.sum``; ``cl.softmax`` records the same), and they are lowered as identity graphs
-without the derivation of ``pipeline.plans.lower``: nothing is derived for them.
+``cl.sum``; ``cl.softmax`` records the same), and they are lowered as identity graphs.
 
-:func:`streamed_ir` then lists every reduction conflict of the graph
-(``schedule.streaming.obstacles``, what ``pipeline.plans`` asks), CHECKS it against what
-the test expects, and does what lowering does after the search: a conflict the test serves
-gets a ``Streaming`` record keyed by the graph itself (the rule is the one the engine finds
-for every program here, ``acc * exp(m - m')``), one it expects refused gets the engine's
-own reason in ``ir.streaming_refusals``. The assembly is then held to the record; whether
-the record is right is the engine's business (``tests/update``).
+A tiling that steps a reduction under the max has tile maps that disagree: a conflict
+(``schedule.conflicts``), which ``pipeline.plans`` repairs with the updates the second pass
+finds. The tests of the scheduler and of the repair do not run that search:
+:func:`repaired_ir` lists the conflicts of the tiling the search starts from
+(:func:`conflicts_of`), CHECKS them against what the test expects, and notes on the graph
+what each gets (``ir.hand``): a repair written by hand (:func:`hand_repair`: the update the
+engine finds for every program here, ``acc * exp(m - m') + tile``, and the max by its own
+op), or the engine's own reason for none. :func:`candidates` searches the tilings with
+those. The repair is then held to what it was given; whether that is right is the engine's
+business (``tests/update``).
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ from __future__ import annotations
 import cleave.lang as cl
 from cleave.frontend import trace
 from cleave.ir.ops import Exp, ReduceMax
-from cleave.ir.update_rule import Streaming, loop_key
+from cleave.ir.update_rule import Conflict, Repair, conflict_key, rescaled
 from cleave.pipeline.plans import _lower_structure
 from cleave.pipeline.superopt import GraphSet
 
@@ -158,58 +160,104 @@ def maxes(ir) -> list:
     return [n for n in ir.nodes if type(n) is ReduceMax]
 
 
-def obstacles_of(ir) -> list:
-    """``schedule.streaming.obstacles`` of ``ir``, as ``pipeline.plans`` asks them."""
-    from cleave.schedule.streaming import obstacles
-    from cleave.schedule.tiling import reduction_ancestors, scheduled_reductions
+def conflicts_of(ir) -> list:
+    """The conflicts of ``ir`` (``ir.update_rule.Conflict``, graph order) as the tile maps
+    of the tiling its search starts from show them (``schedule.search.probe_conflicts``):
+    every reduction at its smallest step, the ones a later reduction over their dim is
+    computed from at their full extent."""
+    from cleave.schedule.search import probe_conflicts
 
-    nodes, red = scheduled_reductions(ir)
-    return obstacles(nodes, red, reduction_ancestors(nodes))
-
-
-def record(ir, obstacle, factor=FACTOR):
-    """Put a record for ``obstacle`` on its max: ``factor`` for every accumulator, keyed by
-    ``ir`` itself. Returns ``(the max, the record)``."""
-    full = next(n for n in ir.nodes if n.name == obstacle.full)
-    full.streaming = Streaming(obstacle.loops, tuple((a, factor) for a in obstacle.loops),
-                               loop_key(ir, obstacle.full, obstacle.loops))
-    return full, full.streaming
+    return [Conflict(c.full, tuple(c.loops)) for c in probe_conflicts(ir)]
 
 
-def engine_refusal(fn, shapes, ir, obstacle, dtype=cl.f16) -> str:
+def hand_repair(ir, conflict, factor=FACTOR) -> Repair:
+    """The repair of ``conflict`` written by hand, keyed by ``ir`` itself: the full-extent
+    value folds its tile in by its own op, every loop under it is rescaled by ``factor``
+    and then adds its tile."""
+    full = next(n for n in ir.nodes if n.name == conflict.full)
+    updates = ((conflict.full, (type(full).combine, "a", "r")),) + tuple(
+        (name, rescaled(factor)) for name in conflict.loops)
+    return Repair(conflict.full, tuple(conflict.loops), updates,
+                  conflict_key(ir, conflict.full, tuple(conflict.loops)))
+
+
+def engine_refusal(fn, shapes, ir, conflict, dtype=cl.f16) -> str:
     """What the engine says of a conflict of ``fn``'s identity graph (lowered to ``ir``):
-    its refusal, or ``""`` where it finds a rule."""
-    from cleave.ir.update_rule import loop_key
+    its refusal, or ``""`` where it finds a repair."""
     from cleave.pipeline.update import engine
     from cleave.pipeline.update.instantiate import Recipe
 
     (graph,) = list(GraphSet.identity(trace(fn, shapes, dtype)))
-    d = engine.run(ir, obstacle, Recipe.of(graph),
-                   key=loop_key(ir, obstacle.full, obstacle.loops))
+    d = engine.run(ir, conflict, Recipe.of(graph),
+                   key=conflict_key(ir, conflict.full, tuple(conflict.loops)))
     return d.refused
 
 
-def streamed_ir(fn, shapes, *refused, dtype=cl.f16, factor=FACTOR):
+def repaired_ir(fn, shapes, *refused, dtype=cl.f16, factor=FACTOR):
     """Lower ``fn`` and check its conflicts against ``refused``: one entry per conflict in
-    graph order, ``None`` for one the test serves (it gets a record by hand) or a phrase of
-    the reason the engine gives it none (:func:`engine_refusal`; it goes to
-    ``ir.streaming_refusals``, as lowering writes it). No entry at all: one conflict,
-    served."""
+    graph order, ``None`` for one the test repairs by hand or a phrase of the reason the
+    engine gives it no repair (:func:`engine_refusal`). No entry at all: every conflict is
+    repaired by hand. ``ir.hand`` then maps each conflict's full-extent node to ``factor``
+    or to the engine's reason; :func:`candidates` and :func:`repairer` read it."""
     ir = lowered(fn, shapes, dtype)
-    found = obstacles_of(ir)
+    found = conflicts_of(ir)
     refused = refused or (None,) * len(found)
-    assert len(refused) == len(found), f"{len(found)} obstacles, {len(refused)} expectations"
-    reasons = []
-    for obstacle, want in zip(found, refused):
+    assert len(refused) == len(found), f"{len(found)} conflicts, {len(refused)} expectations"
+    ir.hand = {}
+    for conflict, want in zip(found, refused):
         if want is None:
-            record(ir, obstacle, factor)
+            ir.hand[conflict.full] = factor
         else:
-            why = engine_refusal(fn, shapes, ir, obstacle, dtype)
-            assert want in why, (obstacle.full, why, want)
-            reasons.append(f"{obstacle.full}: {why}")
-    if found:
-        ir.streaming_refusals = reasons
+            why = engine_refusal(fn, shapes, ir, conflict, dtype)
+            assert want in why, (conflict.full, why, want)
+            ir.hand[conflict.full] = f"{conflict.full}: {why}"
     return ir
+
+
+def repairer(ir, build: bool = True):
+    """A ``search_tiling(repair=...)`` callback for ``ir``: every conflict of a candidate
+    gets the repair ``ir.hand`` names (:func:`hand_repair` with its factor; a graph without
+    ``hand`` repairs every conflict with ``FACTOR``), and the candidate stays iff none of
+    them is refused there and -- with ``build`` -- the build schedules it
+    (``schedule_kernel``), as ``pipeline.plans`` decides it. ``repair.reasons`` counts the
+    rejections by reason."""
+    from collections import Counter
+
+    from cleave.core.errors import ScheduleRejected
+    from cleave.schedule.repair import reason_key
+    from cleave.schedule.tiling import schedule_kernel
+
+    hand = getattr(ir, "hand", None)
+
+    def repair(cand) -> bool:
+        if cand.unresolved:
+            repair.reasons[reason_key(cand.unresolved)] += 1
+            return False
+        repairs = {}
+        for c in cand.conflicts:
+            given = FACTOR if hand is None else hand.get(c.full, FACTOR)
+            if isinstance(given, str):
+                repair.reasons[given] += 1
+                return False
+            repairs[c.full] = hand_repair(ir, Conflict(c.full, tuple(c.loops)), given)
+        cand.repairs = repairs
+        if build:
+            try:
+                schedule_kernel(cand)
+            except ScheduleRejected as e:
+                repair.reasons[reason_key(e)] += 1
+                return False
+        return True
+
+    repair.reasons = Counter()
+    return repair
+
+
+def candidates(ir, topk: int = 100000, **kw) -> list:
+    """The tilings of ``ir`` with its conflicts repaired by hand (:func:`repairer`)."""
+    from cleave.schedule import search_tiling
+
+    return list(search_tiling(ir, topk=topk, repair=repairer(ir), **kw))
 
 
 def chained_reference(partial, combine, program, inputs):

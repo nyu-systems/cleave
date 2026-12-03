@@ -35,6 +35,7 @@ from . import (
     MaskedLse2,
     MaskedScore,
     Matmul,
+    Max,
     ReduceMax,
     Mul,
     PagedGather,
@@ -134,6 +135,8 @@ _SPECS = (
     _spec(Sub, ["kn_sub_op"], "native", "binary"),
     _spec(Mul, ["kn_mul_op"], "native", "binary"),
     _spec(Div, ["kn_div_op"], "native", "binary"),
+    # Not lowered from a program: the update of a carried max, written by a loop's repair.
+    _spec(Max, axis_map="binary"),
     _spec(Exp, ["kn_exp_op"], "native", "identity"),
     _spec(Silu, ["kn_silu_op"], "native", "identity"),
     _spec(Sqrt, ["kn_sqrt_op"], "native", "identity"),

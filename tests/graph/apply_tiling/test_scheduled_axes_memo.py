@@ -28,7 +28,6 @@ CASES = {
     "mha_bhsd": (g.mha_bhsd_graph, (1, 32, 4096, 4096, 64), {}),
     "matmul_matmul_small_n": (g.matmul_matmul_graph, (4096, 64, 64), {}),
     "mha_split_partial": (g.mha_split_partial_graph, (1, 32, 4, 4096, 1024, 64), {}),
-    "qknorm": (g.qknorm_graph, (1, 64, 8, 4096, 4096, 128), {"topk": 32, "force_fusion": True}),
 }
 
 

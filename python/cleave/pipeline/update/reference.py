@@ -8,12 +8,24 @@ name.
 
     old state   F(H)        graph at |H|      on the inputs cut to H
     new state   F(H ++ T)   graph at |H|+|T|  on the inputs cut to H ++ T
+    own         F(T)        graph at |T|      on the inputs cut to T: every state on the
+                tile alone (what the full-extent value's own update reads)
     tile        the graph at |T| on the inputs cut to T, with the full-extent value given
                 as the NEW one (the tile computation re-wired to read m')
     first iter  old state = the full-extent value's start value and zeros
 
 for every draw of ``DRAWS`` and every prefix of ``STEPS``: every row of every case is a test.
 Where the graph cannot be built or evaluated so, there is no test (``NO_TEST``) and no rule.
+
+The full-extent value is tested as the loop carries it: with the constant the flat graph
+adds to it before anything else reads it (``update_rule.Offset``) in it, from the first
+iteration on. The tile and the states under it are the flat graph's own, which adds that
+constant itself.
+
+The full-extent value's own update is a function of its old value and its value on the
+tile only where the field gives its op one: ``reference_set(flat, ordered=True)`` is the
+same data with a max evaluated by its laws (``field``). The states under it are tested on
+the first pass's own values, where the value before and after an iteration are independent.
 
 The same instances also run in floating point, in the program's dtype, for the ranking's
 replay of the loop (``rank``): ``sample``, ``state``, ``start``, ``magnitude``.
@@ -25,7 +37,7 @@ from dataclasses import dataclass, field as dfield
 
 import numpy as np
 
-from ...ir.update_rule import signature
+from ...ir.update_rule import offset_of, signature
 from ...runtime.reference import values
 from . import field
 from .texts import NO_TEST, Refused
@@ -48,13 +60,6 @@ def symbol_order(s):
     return (type(s).__name__, s)
 
 
-def combine_of(node):
-    """The reducer of a full-extent node as a torch function (``type(node).combine``)."""
-    import torch
-
-    return {"max": torch.maximum, "add": torch.add}[type(node).combine]
-
-
 def folds_to(combined, whole, magnitude, count: int) -> bool:
     """Whether ``combined`` (the fold of a full-extent value over a prefix and over the next
     tile, as the kernel carries it) is ``whole`` (its value over both, ``count`` elements of
@@ -64,16 +69,6 @@ def folds_to(combined, whole, magnitude, count: int) -> bool:
     that is not a running reduction of the looped dim misses by far more."""
     bound = (count + 1) * 2.0 ** -23 * magnitude()
     return bool(((combined.float() - whole.float()).abs() <= bound).all())
-
-
-def carry_init(flat_graph_node, full: str):
-    """Where the carried value of ``full`` starts (``carry_init`` of its class; None: zero),
-    or no test where its class declares no combine: such a value is not carried."""
-    cls = type(flat_graph_node)
-    if getattr(cls, "combine", None) is None:
-        raise no_test(full, f"{full} is a {cls.__name__}, which declares no combine of its "
-                      "value over a prefix and over the next tile: the loop cannot carry it")
-    return cls.carry_init
 
 
 def _node(graph, name):
@@ -143,6 +138,7 @@ class Flat:
         self._want = signature(self.program_graph, dtypes=self.dtype != "float32")
         self.sizes = {s: self.recipe.sizes[s] for s in self.recipe.symbols
                       if s not in self._looped}
+        self.offset = offset_of(self.program_graph, self.full)
 
     def graph(self, n: int):
         """The flat graph with the looped dim at ``n``: the program's graph, or no test."""
@@ -213,25 +209,33 @@ class Flat:
         """Random field inputs of the graph at looped extent ``n``."""
         return field.random_inputs(self._shapes(n), seed)
 
-    def field_state(self, inputs, start: int, length: int, given=None, given_zeros=None):
+    def field_state(self, inputs, start: int, length: int, given=None, given_zeros=None,
+                    ordered=False):
         """``(values, zero-divisor bits)``: the full-extent value and the accumulators on
         ``[start, start + length)``, in the field (``field.values``)."""
         try:
             env, _, zeros = field.values(self.graph(length), self.cut(inputs, start, length),
-                                         given, given_zeros, with_zeros=True)
+                                         given, given_zeros, with_zeros=True, ordered=ordered)
         except field.NoField as e:
             raise no_test(self.full, str(e)) from e
         names = (self.full, *self.accs)
         return {k: env[k] for k in names}, {k: zeros[k] for k in names}
 
+    def field_carried(self, value):
+        """The full-extent value ``value`` as the loop carries it: with its offset in it."""
+        if self.offset is None:
+            return value
+        return field.add(value, int(self.offset.value(field.scalar, field.mul, field.div)))
+
     def field_start(self, like: dict) -> dict:
-        """The state before the first iteration: the full-extent value's start value (its
-        ``carry_init``, zero where it has none) and zeros."""
+        """The state before the first iteration: the full-extent value's start value (the
+        ``carry_init`` of its class; else zero, as the loop carries it) and zeros."""
         import torch
 
-        init = carry_init(self.node(self.tile, self.full), self.full)
-        start = 0 if init is None else field.scalar(init)
-        out = {self.full: torch.full_like(like[self.full], start)}
+        init = getattr(type(self.node(self.tile, self.full)), "carry_init", None)
+        zero = torch.zeros_like(like[self.full])
+        out = {self.full: self.field_carried(zero) if init is None
+               else torch.full_like(zero, field.scalar(init))}
         for acc in self.accs:
             out[acc] = torch.zeros_like(like[acc])
         return out
@@ -256,21 +260,41 @@ class Flat:
 
     def magnitude(self, inputs, start: int, length: int):
         """Per element of the full-extent value: the sum of the absolute values of what it
-        reduces over ``[start, start + length)`` (float32; ``folds_to``)."""
+        reduces over ``[start, start + length)`` (float32; ``folds_to``). For a contraction,
+        of the products it sums."""
+        from ...runtime.reference import REFERENCES
+
         env, _ = values(self.graph(length), self.cut(inputs, start, length))
         node = self.node(length, self.full)
-        operand = env[node.inputs[0].src_node.name].float().abs()
-        return operand.sum(dim=node.axis).reshape(env[self.full].shape)
+        edges = sorted(node.inputs, key=lambda e: e.dst_id)
+        operands = [env[e.src_node.name].float().abs() for e in edges]
+        if hasattr(node, "axis"):
+            return operands[0].sum(dim=node.axis).reshape(env[self.full].shape)
+        return REFERENCES[type(node)](node, operands).float().reshape(env[self.full].shape)
+
+    def carried(self, value):
+        """The float full-extent value ``value`` as the loop carries it (``field_carried``)."""
+        return value if self.offset is None else value + self.offset.value()
 
     def start(self, like: dict) -> dict:
         """The float state before the first iteration: the start value and zeros."""
         import torch
 
-        init = carry_init(self.node(self.tile, self.full), self.full)
-        out = {self.full: torch.full_like(like[self.full], 0.0 if init is None else init)}
+        init = getattr(type(self.node(self.tile, self.full)), "carry_init", None)
+        zero = torch.zeros_like(like[self.full])
+        out = {self.full: self.carried(zero) if init is None else torch.full_like(zero, init)}
         for acc in self.accs:
             out[acc] = torch.zeros_like(like[acc])
         return out
+
+    def read_as(self, carried) -> dict:
+        """What to give an instance (``given`` of :meth:`state`) for its states to read the
+        full-extent value ``carried`` as the loop holds it: the value itself, or -- where
+        the loop holds it with its offset -- what the node that adds the offset would have
+        given its readers."""
+        if self.offset is None:
+            return {self.full: carried}
+        return {self.offset.adder: self.offset.scaled(carried)}
 
 
 @dataclass(eq=False)
@@ -284,6 +308,7 @@ class Case:
     old: dict  # F(H): full-extent value and accumulators (the start state for H empty)
     new: dict  # F(H ++ T)
     tile: dict  # the tile's results, computed with the NEW full-extent value
+    own: dict = None  # F(T): every state on the tile alone
     full: str = ""
     zeros: dict = None  # part -> {name: bits}
 
@@ -300,34 +325,45 @@ class Case:
         return self.zeros[part][name].reshape(self.rows, -1).numpy()
 
 
-def extension(flat: Flat, inputs, prefix: int, label: str) -> Case:
+def extension(flat: Flat, inputs, prefix: int, label: str, ordered: bool = False) -> Case:
     """The case ``F(H) -> F(H ++ T)`` for ``|H| = prefix`` and the next tile ``T``."""
     t = flat.tile
-    new, new_zeros = flat.field_state(inputs, 0, prefix + t)
-    own, _ = flat.field_state(inputs, prefix, t)  # the tile alone: its own shapes
+    new, new_zeros = flat.field_state(inputs, 0, prefix + t, ordered=ordered)
+    own, own_zeros = flat.field_state(inputs, prefix, t, ordered=ordered)  # the tile alone
     for name in (flat.full, *flat.accs):
         shapes = {tuple(new[name].shape), tuple(own[name].shape)}
         if len(shapes) != 1:
             raise no_test(flat.full, f"{name} changes shape with the looped dim "
                           f"({sorted(shapes)}): the dim sizes more than the loop")
     if prefix:
-        old, old_zeros = flat.field_state(inputs, 0, prefix)
+        old, old_zeros = flat.field_state(inputs, 0, prefix, ordered=ordered)
     else:
         old = flat.field_start(new)
         old_zeros = {k: v.new_zeros(v.shape) for k, v in old.items()}
     tile, tile_zeros = flat.field_state(inputs, prefix, t, given={flat.full: new[flat.full]},
-                                        given_zeros={flat.full: new_zeros[flat.full]})
-    zeros = {"old": old_zeros, "new": new_zeros, "tile": tile_zeros}
-    return Case(label, prefix, old, new, tile, flat.full, zeros)
+                                        given_zeros={flat.full: new_zeros[flat.full]},
+                                        ordered=ordered)
+    new[flat.full] = flat.field_carried(new[flat.full])
+    if prefix:
+        old[flat.full] = flat.field_carried(old[flat.full])
+    zeros = {"old": old_zeros, "new": new_zeros, "tile": tile_zeros, "own": own_zeros}
+    return Case(label, prefix, old, new, tile, own, flat.full, zeros)
 
 
-def reference_set(flat: Flat) -> list:
-    """Every case: per draw of ``DRAWS``, every prefix of ``STEPS``."""
+def reference_set(flat: Flat, ordered: bool = False) -> list:
+    """Every case: per draw of ``DRAWS``, every prefix of ``STEPS``. ``ordered``: with a max
+    evaluated by its laws (module docstring)."""
     cases = []
     for seed in DRAWS:
         inputs = flat.field_sample(N, seed)
-        cases += [extension(flat, inputs, p, f"draw {seed} prefix {p}") for p in STEPS]
+        cases += [extension(flat, inputs, p, f"draw {seed} prefix {p}", ordered)
+                  for p in STEPS]
     return cases
+
+
+def has_ordered(flat: Flat) -> bool:
+    """Whether ``reference_set(flat, ordered=True)`` is other data than the plain set."""
+    return field.has_ordered(flat.graph(flat.tile))
 
 
 def block(cases, part: str, name: str) -> np.ndarray:

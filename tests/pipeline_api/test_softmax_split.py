@@ -9,7 +9,7 @@ unsplit search) and the ``GraphSet`` keeps the split that was asked for (``state
 its own split, a combine that applies the found repair and runs the solo graph's
 epilogue. Where no pair is built the refusal says why, in its own words:
 
-  P1  this graph carries no update rule over that dim[: {its streaming refusals}]
+  P1  a loop of this graph over that dim has no repair[: {why, per conflict of that loop}]
   P2  {op_type} on the way to the loop state reads no split input
   P3  no symbolic split factor for the looped dim
   P4  {acc} {dims} is not the full-extent value {rows} with at most one trailing axis
@@ -36,6 +36,7 @@ from cleave import pipeline as P
 from cleave.core.errors import LoweringRejected, SpecError
 from cleave.frontend import trace
 from cleave.ir.graph_utils import boundary_signature
+from cleave.ir.update_rule import Repair
 from cleave.lower.state_split import SplitRefused, combine_graph
 from cleave.pipeline.plans import (
     NO_UPDATE_RULE,
@@ -46,16 +47,19 @@ from cleave.pipeline.plans import (
     UNSEARCHED,
     bind_inputs,
     lower,
+    repair_of,
 )
 from cleave.pipeline.superopt import GraphSet, SearchedGraph, state_split_dims
 from cleave.pipeline.update.texts import NO_RULE
 from cleave.runtime.reference import output_order, output_roles, placeholder_order
+from cleave.schedule.search import probe_conflicts
 
 FACTOR = ("exp", ("sub", "m", "m'"))
-# the traced order: no update of its value matmul reproduces the flat graph, under the max
-# nor under the row sum (a conflict of its own)
-TRACED = (f"reduce_max_2_5: {NO_RULE.format(acc='mma_10', budget=5)}; "
-          f"reduction_2_8: {NO_RULE.format(acc='mma_10', budget=5)}")
+# the traced order: under the max no update of its value matmul reproduces the flat graph,
+# and the row sum, a conflict of its own once the matmul loops under it, has no update of
+# itself there (its tiles are relative to the max so far)
+TRACED = (f"reduce_max_2_5: {NO_RULE.format(state='mma_10', budget=5)}; "
+          f"reduction_2_8: {NO_RULE.format(state='reduction_2_8', budget=5)}")
 
 
 def attention(q: cl.Tensor["H", "SQ", "D"], k: cl.Tensor["H", "SKV", "D"],
@@ -76,7 +80,7 @@ def plus_queries(q: cl.Tensor["H", "SQ", "D"], k: cl.Tensor["H", "SKV", "D"],
 
 
 def centered(x: cl.Tensor["R", "C"]):
-    """A max over the split dim with nothing that loops under it: no obstacle at all."""
+    """A max over the split dim with nothing that loops under it: no conflict at all."""
     return x - cl.max(x, -1, keepdim=True)
 
 
@@ -145,8 +149,10 @@ def test_search_a_split_over_the_softmax_dim_is_searched_unsplit(tmp_path, monke
 def test_search_the_flash_graph_lowers_to_a_pair_built_from_its_loop_state():
     """``lower(solo graph, f)``: the partial returns each split's accumulators and max
     (float32, the max last, role "shift"), bound to the program's inputs; the combine
-    reads exactly those tensors and returns the program's output. Each stage carries the
-    update rule derived for it, so either may loop over the dim it reduces."""
+    reads exactly those tensors and returns the program's output. A loop of either stage
+    over the dim its max reduces has its one conflict, and the repair found for that
+    stage: either may loop over that dim, whatever its extent (the finest tiling shows the
+    conflict of a split of 32 keys too, which the value matmul takes in one step)."""
     graphs = _graphs()
     graph = _flash(graphs)
     for factor in (4, 8):
@@ -159,12 +165,13 @@ def test_search_the_flash_graph_lowers_to_a_pair_built_from_its_loop_state():
         assert output_roles(partial) == ("shift", "", "") and output_roles(combine) == ("",)
         assert bind_inputs(partial, graphs.program) is not None
         for stage in (partial, combine):
-            assert stage.streaming_refusals == []
-            (record,) = [n.streaming for n in stage.nodes
-                         if getattr(n, "streaming", None) is not None]
-            assert dict(record.rules) == {acc: FACTOR for acc in record.loops}
+            (conflict,) = probe_conflicts(stage)
+            repair = repair_of(stage, conflict)
+            assert isinstance(repair, Repair), repair
+            assert repair.factors() == {acc: FACTOR for acc in repair.loops}
         (merged,) = [n for n in combine.nodes if n.name == "state_max"]
-        assert merged.streaming is not None  # the combine streams over the split axis
+        # the combine loops over the split axis: its conflict is the merged max's
+        assert [c.full for c in probe_conflicts(combine)] == [merged.name]
 
 
 def test_search_every_factor_of_the_flash_graph_has_partial_and_combine_plans():
@@ -184,7 +191,7 @@ def test_search_every_factor_of_the_flash_graph_has_partial_and_combine_plans():
     assert sorted((r.graph_index, r.variant, r.role) for r in split) == [
         (traced.index, f"split-k={f}", "partial") for f in (4, 8)]
     why = f"graph {traced.index}: split over SKV: {NO_UPDATE_RULE}: {TRACED}"
-    assert NO_UPDATE_RULE == "this graph carries no update rule over that dim"
+    assert NO_UPDATE_RULE == "a loop of this graph over that dim has no repair"
     for refusal in split:
         assert isinstance(refusal.error, LoweringRejected) and str(refusal.error) == why
     assert "LoweringRejected: graph" in plans.summary()
@@ -266,7 +273,7 @@ def test_search_a_program_without_such_a_max_is_split_by_the_search():
 
 
 def test_search_p1_a_graph_whose_max_carries_nothing_over_the_dim():
-    """A max over the split dim that nothing loops under: no obstacle, so no refusal of
+    """A max over the split dim that nothing loops under: no conflict, so no reason of
     one to quote."""
     (graph,) = _graphs(centered, (("R", 64), ("C", 256)), ("C",))
     assert _refused(graph, 4) == f"graph 0: split over C: {NO_UPDATE_RULE}"
@@ -307,10 +314,10 @@ def test_search_p4_an_accumulator_that_is_not_the_rows_with_one_trailing_axis():
     (H, SKV, D) next to rows (H, SQ))."""
     graph = _flash(_graphs())
     (ir,) = lower(graph)
-    (full,) = [n for n in ir.nodes if getattr(n, "streaming", None) is not None]
+    (conflict,) = probe_conflicts(ir)  # the max, held whole over the loop of its sums
     keys = next(n for n in ir.nodes if n.is_placeholder() and n.input_index == 1)
     with pytest.raises(SplitRefused) as info:
-        combine_graph(ir, full.name, ((keys.name, FACTOR),), 4, split_pos=1,
+        combine_graph(ir, conflict.full, ((keys.name, FACTOR),), 4, split_pos=1,
                       out_dtype=graph.dtype)
     assert str(info.value) == (f"{keys.name} (4, 4, 256, 16) is not the full-extent value "
                                "(4, 4, 16) with at most one trailing axis")

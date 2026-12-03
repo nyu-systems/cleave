@@ -61,13 +61,10 @@ def auto_max_ops(n_ops: int, n_outputs: int, split: bool) -> int:
 class ScheduleConfig(_Replace):
     topk: int = 1000
     split_k: tuple[int, ...] = ()
-    fusion: Literal["auto", "force", "off"] = "auto"
     hints: dict | None = None  # extra keyword arguments for cleave.schedule.search_tiling
 
     def __post_init__(self):
         object.__setattr__(self, "split_k", tuple(int(f) for f in (self.split_k or ())))
-        if self.fusion not in ("auto", "force", "off"):
-            raise SpecError(f"fusion must be 'auto', 'force' or 'off', got {self.fusion!r}")
         if self.topk < 1:
             raise SpecError(f"topk must be >= 1, got {self.topk}")
 

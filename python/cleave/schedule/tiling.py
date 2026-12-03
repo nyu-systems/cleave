@@ -775,11 +775,11 @@ def reduction_ancestors(nodes):
 def absorbed_reductions(nodes, rstep_map, ancestors=None, carried=None):
     """The reductions of ``nodes`` that ``apply_tiling`` schedules inside another's loop.
 
-    ``carried`` (``streaming.streamed``: ``{full-extent node: its looped descendants}``)
-    names the ancestors that are NOT absorbed although they iterate inside a descendant's
-    loop: a running max over the very dim the loop steps is advanced by the loop's own
-    counter and carried across iterations, where every descendant that iterates steps as
-    it does (anything else is refused by ``_refuse_carried_out_of_step``).
+    ``carried`` (``TileDict.carried``: ``{reduction: the loops it steps with}``, the
+    conflicts of the candidate's tile maps as its repair resolves them) names the
+    ancestors that are NOT absorbed although they iterate inside a descendant's loop: a
+    running max over the very dim the loop steps is advanced by the loop's own counter
+    and carried across iterations, at the step of every descendant that iterates.
 
     A reduction that iterates (step < extent) while one of its descendant reductions
     also iterates is absorbed into that descendant's loop (see the merge in
@@ -814,7 +814,6 @@ class _ScheduledAxes(NamedTuple):
     out_tokens: dict  # ``build_output_axis_provenance`` of ``nodes``
     red_tokens: dict  # ``build_reduction_axis_provenance`` of ``nodes``
     ancestors: dict  # ``reduction_ancestors`` of ``nodes``
-    carried: dict = {}  # ``streaming.streamed`` of ``nodes``: full-extent node -> its loops
 
 
 # id(flat graph) -> (weak reference to it, its _ScheduledAxes). A ``Graph`` is a mutable
@@ -823,26 +822,11 @@ _SCHEDULED_AXES: dict = {}
 
 
 def _structure(flat_graph) -> tuple:
-    """The nodes of ``flat_graph`` and how they are wired, by name, with the streaming
-    record of each (what ``_ScheduledAxes.carried`` is read from).
-
-    A graph that carries a record also gives its ``signature``: whether a record is
-    honoured depends on every semantic attribute and dtype its key hashes
-    (``streaming.streamed``), so an edit of one of them in place reads the graph again,
-    and ``carried`` agrees with what the policy is told."""
-    wiring = tuple(
-        (
-            n.name,
-            tuple((e.src_node.name, e.src_id) for e in n.inputs),
-            getattr(n, "streaming", None),
-        )
+    """The nodes of ``flat_graph`` and how they are wired, by name."""
+    return tuple(
+        (n.name, tuple((e.src_node.name, e.src_id) for e in n.inputs))
         for n in flat_graph.nodes
     )
-    if all(record is None for _, _, record in wiring):
-        return wiring
-    from ..ir.update_rule import signature
-
-    return wiring + (signature(flat_graph, dtypes=True),)
 
 
 def _scheduled_axes(flat_graph) -> _ScheduledAxes:
@@ -867,18 +851,7 @@ def _scheduled_axes(flat_graph) -> _ScheduledAxes:
     out_tokens = build_output_axis_provenance(ordered_nodes)
     red_tokens = build_reduction_axis_provenance(ordered_nodes, out_tokens)
     ancestors = reduction_ancestors(ordered_nodes)
-    from .streaming import streamed
-
-    axes = _ScheduledAxes(
-        structure,
-        ordered_nodes,
-        out_tokens,
-        red_tokens,
-        ancestors,
-        # The records are read off the clone; whether each is honoured is asked of the
-        # graph itself (its key), as the policy asks it.
-        streamed(ordered_nodes, red_tokens, ancestors, flat_graph),
-    )
+    axes = _ScheduledAxes(structure, ordered_nodes, out_tokens, red_tokens, ancestors)
 
     key = id(flat_graph)
 
@@ -903,12 +876,6 @@ def scheduled_reductions(flat_graph):
     return axes.nodes, axes.red_tokens
 
 
-def carried_reductions(flat_graph) -> dict:
-    """``streaming.streamed`` of ``flat_graph`` as ``apply_tiling`` sees it (split views
-    removed): what the policy has to agree with."""
-    return _scheduled_axes(flat_graph).carried
-
-
 def _held_axis_tokens(ordered_nodes, rstep_map, red_tokens, ancestors=None, carried=None):
     """Provenance tokens of the axes that absorbed reductions hold whole.
 
@@ -921,7 +888,6 @@ def _held_axis_tokens(ordered_nodes, rstep_map, red_tokens, ancestors=None, carr
         return tokens[0] if tokens else set()
 
     absorbed = absorbed_reductions(ordered_nodes, rstep_map, ancestors, carried)
-    _refuse_carried_out_of_step(ordered_nodes, rstep_map, carried)
     # These are refusals, not asserts: without them the tiling would be scheduled into
     # a kernel that reads the wrong slices, and ``python -O`` drops an assert.
     held = set()
@@ -943,31 +909,16 @@ def _held_axis_tokens(ordered_nodes, rstep_map, red_tokens, ancestors=None, carr
     return held
 
 
-def records_in_use(carried, rstep_map) -> dict:
-    """The entries of ``carried`` (``streaming.streamed``) that a candidate uses: those
-    with a loop the candidate steps. A tiling that holds every loop of a record whole
-    reads the value finished, as it would without the record, which it does not consult.
-    """
-
-    def steps(node):
-        return node in rstep_map and (
-            _get_rstep_for_axis(node, rstep_map[node]) < node.raxis[0].dom.extent
-        )
-
-    return {full: loops for full, loops in (carried or {}).items()
-            if any(steps(node) for node in loops)}
-
-
 def _refuse_carried_out_of_step(ordered_nodes, rstep_map, carried):
-    """A carried full-extent value steps with the loop that carries it, or not at all.
+    """A carried value steps with the loop that carries it.
 
-    The loop of its descendants has one counter. A max that is stepped differently from
-    a descendant that iterates would be taken over the wrong slices; a max that is not
-    stepped while a descendant iterates would be the max of one slice, used as if it
-    were the max of the row. A record none of whose loops the tiling steps is not in use
-    (``records_in_use``).
+    The loop of the reductions under it has one counter. A carried value stepped
+    differently from one of them would be taken over the wrong slices; one that is stepped
+    while a reduction that reads it is not would be the value of one slice, used as if it
+    were the value of the whole dim. The policy's resolution gives every candidate steps
+    that agree (``DefaultPolicy._resolve``); a step map made by hand is held to it here.
     """
-    for full, loops in records_in_use(carried, rstep_map).items():
+    for full, loops in (carried or {}).items():
         full = next((n for n in ordered_nodes if n == full), None)
         if full is None or full not in rstep_map:
             continue
@@ -1005,7 +956,7 @@ def absorbed_axis_conflict(
     return None
 
 
-def _pin_absorbed_reduction_axes(flat_graph, rstep_map, tile_map, itile_map):
+def _pin_absorbed_reduction_axes(flat_graph, rstep_map, tile_map, itile_map, carried=None):
     """Iteration tiles with every absorbed reduction axis kept at its block extent.
 
     Each tensor dim that carries the axis of an absorbed reduction (see
@@ -1018,12 +969,12 @@ def _pin_absorbed_reduction_axes(flat_graph, rstep_map, tile_map, itile_map):
     axis: its loop would have to advance an axis that has to stay whole.
     """
     axes = _scheduled_axes(flat_graph)
-    _refuse_carried_out_of_step(axes.nodes, rstep_map, axes.carried)
-    if not absorbed_reductions(axes.nodes, rstep_map, axes.ancestors, axes.carried):
+    _refuse_carried_out_of_step(axes.nodes, rstep_map, carried)
+    if not absorbed_reductions(axes.nodes, rstep_map, axes.ancestors, carried):
         return itile_map
 
     pinned = _held_axis_tokens(
-        axes.nodes, rstep_map, axes.red_tokens, axes.ancestors, axes.carried
+        axes.nodes, rstep_map, axes.red_tokens, axes.ancestors, carried
     )
 
     itile_map = dict(itile_map)
@@ -1314,12 +1265,16 @@ def schedule_kernel(cand) -> Graph:
     The scheduled graph, or ``ScheduleRejected``: from ``apply_tiling`` itself (the
     assembly of a carried max included), or because the kernel could not compile for a unit
     extent (``refuse_unit_extents``). The default build (``runtime.compile.
-    build_candidate``) and the softmax accept filter (``streaming.streaming_accept``)
+    build_candidate``) and the pipeline's filter of repaired tilings (``plans._search``)
     both schedule through here, so what the filter keeps is what the build schedules, by
     construction. The paged path calls ``apply_tiling`` itself: it schedules step-1
     tilings only to read them and emits its own kernels for them.
     """
     tiled = apply_tiling(cand)
+    if getattr(cand, "conflicts", None):
+        from .repair import fuse_loop_state
+
+        fuse_loop_state(tiled)
     refuse_unit_extents(tiled)
     refuse_parts_of_computed_tiles(tiled)
     return tiled
@@ -1699,6 +1654,31 @@ def _with_token_axis_deps(output_axis_deps, flat_graph, output_node, inter_chain
     return deps
 
 
+def _carried_by_name(cand, flat_graph) -> dict:
+    """``{reduction: the loops it steps with}`` on the nodes of ``flat_graph`` (the clone
+    ``apply_tiling`` schedules) for the conflicts of ``cand``'s tile maps, with the repair
+    of each written on its reduction (``node.repair``) for ``schedule.repair``.
+
+    ``ScheduleRejected`` for a conflict the candidate has no repair for: its tile maps
+    disagree, and nothing says what the loop would carry."""
+    conflicts = getattr(cand, "conflicts", None) or ()
+    if not conflicts:
+        return {}
+    repairs = getattr(cand, "repairs", None) or {}
+    by_name = {n.name: n for n in flat_graph.nodes}
+    carried = {}
+    for c in conflicts:
+        if c.full not in repairs:
+            raise ScheduleRejected(
+                f"{c.full} needs dim {c.dim} of {c.value} whole ({c.extent}) in a loop that "
+                f"walks it {c.step} at a time, and the tiling has no repair for it"
+            )
+        full = by_name[c.full]
+        full.repair = repairs[c.full]
+        carried[full] = [by_name[name] for name in c.loops]
+    return carried
+
+
 def apply_tiling(cand: List) -> List[Graph]:
     # accumulation context per output-feeding node name (empty: every output intra)
     accumulation = {
@@ -1739,14 +1719,10 @@ def apply_tiling(cand: List) -> List[Graph]:
 
     # remove the split ops and extract the split extent if applicable
     split_extent, flat_graph = _extract_split_extent(cand.flat_graph)
-    # A served record that this tiling does not use is dropped off the clone it schedules,
-    # which then builds as it would without it (``records_in_use``).
-    carried = _scheduled_axes(cand.flat_graph).carried
-    if carried:
-        in_use = records_in_use(carried, cand.rstep_map)
-        for node in flat_graph.nodes:
-            if node in carried and node not in in_use:
-                node.streaming = None
+    # The conflicts of the candidate's tile maps: each one's reduction steps with the loop
+    # under it and is carried by it, as the repair the second pass found says
+    # (``cand.repairs``; a conflict without one has no kernel).
+    carried = _carried_by_name(cand, flat_graph)
 
     # extract flat graph info and initialize the main graph
     graphs = {"main": flat_graph}
@@ -1771,7 +1747,7 @@ def apply_tiling(cand: List) -> List[Graph]:
     tile_map = {k.name: v for k, v in cand.tile_map.items()}
     itile_map = {k.name: v for k, v in cand.itile_map.items()}
     itile_map = _pin_absorbed_reduction_axes(
-        cand.flat_graph, cand.rstep_map, tile_map, itile_map
+        cand.flat_graph, cand.rstep_map, tile_map, itile_map, carried
     )
 
     # set top level threadblock extent and tmap based on the
@@ -1952,11 +1928,11 @@ def apply_tiling(cand: List) -> List[Graph]:
         for gnode in graphs["main"].nodes:
             if isinstance(gnode, GraphNode) and gnode.graph.accumulation:
                 gnode.graph.invariant_nodes = loop_invariant_nodes(gnode.graph)
-    if any(getattr(n, "streaming", None) is not None for n in ordered_nodes):
+    if carried:
         # A carried full-extent value leaves its loop as an accumulator (it may be read
         # outside: the max a split partial returns), so it is registered before the
         # checks and the walk below look at what leaves a loop.
-        from .streaming import carry_early
+        from .repair import carry_early
 
         carry_early(graphs["main"], cand.rstep_map)
     # Every merge is done, the inter outputs' included: a loop's readers are all in it.
@@ -2083,12 +2059,12 @@ def apply_tiling(cand: List) -> List[Graph]:
         )
     _normalize_main_reduction_axes(graphs["main"])
 
-    if any(getattr(n, "streaming", None) is not None for n in ordered_nodes):
-        # A full-extent value with an update rule (``schedule.streaming``): where its
-        # dim ended up looped, it becomes carried state and each accumulator under it gets
-        # its repair -- if the rule was derived for this candidate's flat graph. Here, where
-        # the tiers are final; lazy: the assembly is not even imported for a graph without one.
-        from .streaming import assemble
+    if carried:
+        # The conflicts of this tiling (``schedule.repair``): each one's reduction becomes
+        # state of the loop that walks its dim and every reduction under it gets its
+        # update -- if the repair was found for this candidate's flat graph. Here, where the
+        # tiers are final; lazy: the repair is not even imported for a tiling without one.
+        from .repair import assemble
 
         return assemble(graphs["main"], cand.flat_graph)
     return graphs["main"]

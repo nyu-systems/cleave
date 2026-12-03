@@ -522,7 +522,7 @@ def _test_operators():
         if path == "tests/pipeline_api/test_exact_split_rows.py":
             return "exact_split_rows"
         if path == "tests/pipeline_api/test_carried_sum_gpu.py":
-            return "sum_shifted"
+            return "rms_normalized" if "norm" in test else "sum_shifted"
         if path == "tests/frontend/test_exact_softmax.py":
             if "middle_axis" in test:
                 return "softmax_mid"

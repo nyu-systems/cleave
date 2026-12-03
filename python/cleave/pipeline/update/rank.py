@@ -1,15 +1,16 @@
-"""Ranking of the emittable update rules that reproduce the flat graph: accuracy, cost.
+"""Ranking of the emittable updates that reproduce the flat graph: accuracy, cost.
 
-The test is exact, in a finite field; two rules that agree there can differ by orders of
+The test is exact, in a finite field; two updates that agree there can differ by orders of
 magnitude in floating point (``a * exp(m - m')`` against ``a * exp(m) / exp(m')``), so
-every combination of the holes' rules is replayed as the kernel runs it:
+every combination of the holes' updates is replayed as the kernel runs it:
 
   * the flat graph re-instantiated in the program's dtype (a float16 operand is rounded
-    where the kernel rounds it), a float32 carried state starting at the reducer's start
-    value and zeros, per tile ``m' = combine(m, its value over the tile)``, the tile computation by
-    the flat graph with ``m'`` given, each accumulator updated as the kernel does it,
-    ``a * F + r`` with every subterm of ``F`` evaluated as a node, and at the end the flat
-    graph's own epilogue on the final state, compared with the flat graph on the whole input;
+    where the kernel rounds it), a float32 state starting at the full-extent value's start
+    value and zeros, per tile the full-extent value by its own update (old value, its value
+    over the tile), the tile computation by the flat graph with that new value given, each
+    state under it by its update with every subterm over ``m``, ``m'`` evaluated as a node,
+    and at the end the flat graph's own epilogue on the final state, compared with the flat
+    graph on the whole input;
   * on ``normal @ 32`` (8 tiles), ``normal @ 4`` (the first iteration alone) and every
     adversarial case of the graph at 32 (``runtime.inputs.adversarial_cases``).
 
@@ -27,9 +28,10 @@ sees it.) The rest are ordered by the key ``(grade, cost, size, text)``, smalles
           2^-23`` and ``f = max(best error on the case, rho)``, an error ``v`` has grade
           ``max(0, ceil(log4(max(v, f) / f)) - 1)``; the combination's is its largest.
           Grade 0 = within 4x of what the output can resolve.
-  cost    distinct op nodes of the factors taken together (what the loop pays per iteration)
+  cost    distinct op nodes of the factors taken together (what the loop pays per iteration
+          on top of the states' own ops)
   size    sum of the tree sizes of the updates
-  text    the updates' texts in accumulator-name order (the deterministic tie-break)
+  text    the updates' texts in state-name order (the deterministic tie-break)
 
 No FP64: the replay runs in the program's dtype with a float32 state.
 """
@@ -40,9 +42,9 @@ import itertools
 import math
 from dataclasses import dataclass
 
-from ...ir.update_rule import repair_of, show, size, subterms
+from ...ir.update_rule import factor_of, show, size, subterms, uses
 from ...runtime.reference import values
-from .reference import Flat, combine_of, folds_to
+from .reference import Flat, folds_to
 
 ULP = {"float16": 2.0 ** -10, "bfloat16": 2.0 ** -7, "float32": 2.0 ** -23}
 # An output this many resolutions off the flat graph's is another value (grade 3 and up).
@@ -77,7 +79,8 @@ def evaluate(expr, env, memo=None):
             x = x.reshape(x.shape + (1,) * (y.dim() - x.dim()))
         elif y.dim() < x.dim():
             y = y.reshape(y.shape + (1,) * (x.dim() - y.dim()))
-        out = {"add": torch.add, "sub": torch.sub, "mul": torch.mul, "div": torch.div}[op](x, y)
+        out = {"add": torch.add, "sub": torch.sub, "mul": torch.mul, "div": torch.div,
+               "max": torch.maximum}[op](x, y)
     if memo is not None:
         memo[expr] = out
     return out
@@ -91,39 +94,43 @@ class Replay:
     why: str = ""  # what failed first: "non-finite <what> at tile <k>" or the carried value
 
 
-def replay(kernel: Flat, factors: dict, n: int, distribution: str, *, seed: int = 0,
-           combine=None) -> Replay:
-    """The loop the factors define, run over ``n // kernel.tile`` tiles of one sample."""
+def _context(update) -> list:
+    """The subterms of ``update`` over ``m`` and ``m'`` alone: what a loop computes once per
+    iteration for it, as nodes of their own (a factor and its parts)."""
+    return [s for s in subterms(update) if not uses(s, "a") and not uses(s, "r")]
+
+
+def replay(kernel: Flat, updates: dict, n: int, distribution: str, *, seed: int = 0) -> Replay:
+    """The loop the updates define (state name -> update), run over ``n // kernel.tile``
+    tiles of one sample."""
     import torch
 
-    t = kernel.tile
-    combine = combine or combine_of(kernel.node(t, kernel.full))
+    t, full = kernel.tile, kernel.full
     inputs = kernel.sample(n, seed, distribution)
     ref_env, reference = values(kernel.graph(n), inputs)
-    state = kernel.start({k: ref_env[k].float() for k in (kernel.full, *kernel.accs)})
+    state = kernel.start({k: ref_env[k].float() for k in (full, *kernel.accs)})
     why = ""
     for k, p in enumerate(range(0, n, t)):
         own = kernel.state(inputs, p, t)
-        m_old = state[kernel.full]
-        m_new = combine(m_old, own[kernel.full])
-        tile = kernel.state(inputs, p, t, given={kernel.full: m_new})
-        env, memo = {"m": m_old, "m'": m_new}, {}
-        new = {kernel.full: m_new}
+        m_old = state[full]
+        m_new = evaluate(updates[full], {"a": m_old, "r": own[full]}).float()
+        tile = kernel.state(inputs, p, t, given=kernel.read_as(m_new))
+        shared = {}  # the subterms over m, m' are one node each, whoever reads them
+        new = {full: m_new}
         for acc in kernel.accs:
-            for sub in subterms(factors[acc]):
-                value = evaluate(sub, env, memo)
+            env = {"a": state[acc], "r": tile[acc], "m": m_old, "m'": m_new}
+            for sub in _context(updates[acc]):
+                value = evaluate(sub, env, shared)
                 if not why and not bool(torch.isfinite(value).all()):
                     why = f"non-finite {show(sub)} at tile {k}"
-            f = evaluate(factors[acc], env, memo).float()
-            a = state[acc]
-            f = f.reshape(f.shape + (1,) * (a.dim() - f.dim()))
-            new[acc] = (a * f + tile[acc]).float()
+            new[acc] = evaluate(updates[acc], env, dict(shared)).float()
             if not why and not bool(torch.isfinite(new[acc]).all()):
                 why = f"non-finite {acc} after tile {k}"
         state = new
-    same_value = folds_to(state[kernel.full], ref_env[kernel.full].float(),
+    same_value = folds_to(state[full], kernel.carried(ref_env[full].float()),
                           lambda: kernel.magnitude(inputs, 0, n), n)
-    _, outputs = values(kernel.graph(n), inputs, given=state)
+    _, outputs = values(kernel.graph(n), inputs, given={
+        **{acc: state[acc] for acc in kernel.accs}, **kernel.read_as(state[full])})
     worst = 0.0
     for out, ref in zip(outputs, reference):
         if not why and not bool(torch.isfinite(out.float()).all()):
@@ -152,8 +159,8 @@ def grade(v: float, best: float, rho: float) -> int:
 
 @dataclass
 class Ranked:
-    rules: dict  # accumulator -> update expression
-    factors: dict  # accumulator -> factor expression (``repair_of``)
+    rules: dict  # state -> update expression
+    factors: dict  # state -> factor expression (``factor_of``; None: it only accumulates)
     replays: dict  # case label -> Replay
     rejected: str = ""  # "" = ranked; else "<why> on <case>"
     case: str = ""  # the first case it was rejected on
@@ -182,28 +189,28 @@ def order(rows: list, rho: float) -> list:
     return sorted(kept, key=lambda r: r.key), [r for r in rows if r.rejected]
 
 
-def rank(kernel: Flat, loops: tuple, choices: dict, cases: list, *, combine=None):
-    """Every combination of the holes' rules, ``(ranked best first, rejected)``.
+def rank(kernel: Flat, states: tuple, choices: dict, cases: list):
+    """Every combination of the holes' updates, ``(ranked best first, rejected)``.
 
-    ``choices``: accumulator -> updates that reproduce the flat graph; only those the
-    assembly can emit (``repair_of`` is not None) take part. ``cases``: ``(n, distribution)``."""
-    emittable = {acc: [u for u in choices[acc] if repair_of(u) is not None] for acc in loops}
+    ``states``: the full-extent value, then the states under it; ``choices``: state ->
+    updates that reproduce the flat graph and that a loop can emit. ``cases``:
+    ``(n, distribution)``."""
     rho = resolution(kernel, cases)
     # what an output can be off by rounding: at the coarser of its own dtype and the one the
     # program computes in (a combine returns float32 of float16 values)
     off = OFF * max(rho, ULP.get(kernel.dtype, ULP["float32"]))
     rows = []
-    for combo in itertools.product(*(emittable[acc] for acc in loops)):
-        rules = dict(zip(loops, combo))
-        factors = {acc: repair_of(u) for acc, u in rules.items()}
-        replays = {f"{d}@{n}": replay(kernel, factors, n, d, combine=combine) for n, d in cases}
+    for combo in itertools.product(*(choices[s] for s in states)):
+        rules = dict(zip(states, combo))
+        factors = {s: factor_of(u) for s, u in rules.items()}
+        replays = {f"{d}@{n}": replay(kernel, rules, n, d) for n, d in cases}
         for r in replays.values():
             if not r.why and r.error > off:
                 r.why = f"an output {r.error:.1e} off the flat graph's, {OFF}x its resolution"
         case = next((c for c, r in replays.items() if r.why), "")
         rows.append(Ranked(
             rules, factors, replays, f"{replays[case].why} on {case}" if case else "", case,
-            cost=len(subterms(*factors.values())),
+            cost=len(subterms(*(f for f in factors.values() if f is not None))),
             size=sum(size(u) for u in rules.values()),
-            text="; ".join(f"{acc}' = {show(rules[acc])}" for acc in sorted(rules))))
+            text="; ".join(f"{s}' = {show(rules[s])}" for s in sorted(rules))))
     return order(rows, rho)

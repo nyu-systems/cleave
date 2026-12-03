@@ -31,7 +31,7 @@ import cleave.lang as cl
 from cleave import pipeline as P
 from cleave.frontend import trace
 from cleave.ir.graph_utils import boundary_signature
-from cleave.pipeline.plans import bind_inputs, lower
+from cleave.pipeline.plans import _search, bind_inputs, lower
 from cleave.pipeline.report import validation_kind
 from cleave.pipeline.superopt import GraphSet
 from cleave.runtime.compile import build_candidate
@@ -40,8 +40,8 @@ from cleave.runtime.reference import (build_inputs_and_reference, order_inputs_f
                                       output_order, output_roles, placeholder_order,
                                       reconcile_output_layout)
 from cleave.runtime.validate import compare_outputs, tolerances_of
-from cleave.schedule import apply_tiling, search_tiling
-from cleave.schedule.streaming import sites
+from cleave.schedule import apply_tiling
+from cleave.schedule.repair import sites
 from cleave.schedule.tiling import schedule_kernel
 from tests._lowering import lower_to_cuda
 from tests._tolerances import tolerance_for
@@ -124,13 +124,15 @@ def _program_inputs(prog, case, seed):
 def test_search_the_partial_loops_over_the_keys_of_its_split(cache_root):
     """CPU: the pair of the flash graph, at both factors. The partial returns its max last
     (role "shift") and the combine reads the same three tensors; both are held to every
-    adversarial case. Every tiling of the partial is scheduled: the max carried where the
-    keys of a split are looped (those kernels go through TileLang), the max in place where
-    a step holds the split; the key steps are the solo graph's, up to a split's keys."""
+    adversarial case. Every tiling of the partial is scheduled (``plans._search`` rejects
+    none: each conflict has its repair, and the build takes each tiling): the max carried
+    where the keys of a split are looped (those kernels go through TileLang), the max in
+    place where a step holds the split; the key steps are the solo graph's, up to a split's
+    keys."""
     prog = trace(rows, SHAPES, cl.f16)
     graph = _flash(prog)
     (solo,) = lower(graph)
-    solo_steps = sorted({_key_step(c) for c in search_tiling(solo, topk=1000)})
+    solo_steps = sorted({_key_step(c) for c in _search(solo, 1000, None)})
     assert solo_steps == [64, 128, 256]
     for factor in FACTORS:
         keys = SHAPES["C"] // factor
@@ -145,11 +147,13 @@ def test_search_the_partial_loops_over_the_keys_of_its_split(cache_root):
         assert adversarial_cases(partial) == ADVERSARIAL
         assert adversarial_cases(combine) == ADVERSARIAL
 
-        served = Counter()
+        served, rejected = Counter(), Counter()
         lowered = 0
-        for cand in search_tiling(partial, topk=1000):
+        cands = _search(partial, 1000, None, rejected)
+        assert not rejected, rejected  # none is refused
+        for cand in cands:
             step = _key_step(cand)
-            tiled = schedule_kernel(cand)  # none is refused
+            tiled = schedule_kernel(cand)
             found = sites(tiled)
             if step < keys:
                 (site,) = found

@@ -42,7 +42,7 @@ from cleave.runtime.reference import (execute, make_inputs, order_inputs_for_ker
                                       output_order, output_roles, placeholder_order)
 from cleave.runtime.validate import compare_outputs
 from cleave.schedule import apply_tiling
-from cleave.schedule.streaming import sites
+from cleave.schedule.repair import sites
 from tests._explicit_softmax import chained_reference
 from tests._tolerances import tolerance_for
 

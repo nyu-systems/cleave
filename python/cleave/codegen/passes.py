@@ -9,7 +9,7 @@ from ..ir.graph import (
 )
 from ..ir.analysis import is_mla_value_gemm
 from ..ir.graph_utils import find_topo_sort
-from ..ir.ops import Add, Div, Exp, Matmul, Mul, ReduceSum, Sub
+from ..ir.ops import Add, Div, Matmul, Mul, ReduceSum, Sub
 from ..ir.ops.elementwise import BinaryElementwise
 from .operands import kept_extents
 

@@ -99,11 +99,11 @@ def _lower(program):
     return graph
 
 
-def _policy(graph, force_fusion=False):
+def _policy(graph):
     """The policy ``search_tiling`` builds for ``graph``."""
     outputs = [n for n in graph.nodes if isinstance(n, OutputNode)]
     cls = TCPolicy if any(isinstance(n, Matmul) for n in graph.nodes) else DefaultPolicy
-    return cls(outputs, current_target().arch, force_fusion=force_fusion, flat_graph=graph)
+    return cls(outputs, current_target().arch, flat_graph=graph)
 
 
 def _groups(graph):
@@ -145,7 +145,13 @@ def test_detection_silent_on_demos(monkeypatch, case):
     program = run_demo(monkeypatch, demo, argv)["program"]
     graph = _lower(program)
     assert _policy(graph).reduction_groups == []
-    for cand in search_tiling(graph, topk=4):
+    # Asked with a repair that keeps everything: every tiling of a softmax or an RMS norm
+    # in its traced order walks a dim under a reduction held whole, and a search that is
+    # given no repair leaves those out: it returns nothing for 14 of these 23 demos, and
+    # the loop below would check nothing.
+    cands = search_tiling(graph, topk=4, repair=lambda cand: True)
+    assert cands
+    for cand in cands:
         assert cand.accumulation == {}
         assert "acc=" not in describe_tile(cand)
 

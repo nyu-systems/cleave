@@ -13,6 +13,10 @@ class Matmul(ComputeOpNode):
     # how many significant bits of an operand that format keeps.
     TENSOR_CORE_FORMATS = {"float16": "float16", "bfloat16": "bfloat16", "float32": "tf32"}
     SIGNIFICANT_BITS = {"float16": 11, "bfloat16": 8, "tf32": 11}
+    # What its macro folds a tile into its buffer by when it does not clear it
+    # (``ReduceSum.combine``): a contraction adds, from zero.
+    combine = "add"
+    carry_init = None
 
     def __init__(
         self,
@@ -249,10 +253,12 @@ class ReduceSum(ComputeOpNode):
     _tl_reduce = "T.reduce_sum"
     # Fill value of a loop accumulator before its first iteration (None: T.clear).
     accum_init = None
-    # As a value carried across a loop (``cleave.schedule.streaming``): how its value over a
-    # prefix and over the next tile combine to its value over both (the name of the
-    # reducer: ``pipeline.update.reference.combine_of``), and where the carried value
-    # starts (None: zero, the identity of ``add``; a float32 number otherwise).
+    # What its macro does to its buffer when it does not clear it: the binary op it folds
+    # the tile in by. A loop can emit, in place, exactly an update of that form
+    # (``ir.update_rule.accumulates``); the update search offers the op to the state's own
+    # hole and finds whether the state's update is that. ``carry_init``: where the buffer
+    # starts when other updates of the loop read it (None: zero, the identity of ``add``;
+    # a float32 number otherwise).
     combine = "add"
     carry_init = None
 
@@ -396,8 +402,8 @@ class ReduceMax(ReduceSum):
     kind = "reduce_max"
     _tl_reduce = "T.reduce_max"
     accum_init = -float("inf")
-    # Carried (``ReduceSum.combine``): by max, from a float32 number, not ``-inf``: the first
-    # repair is ``exp(start - m)``, which has to be 0 and not NaN.
+    # Folded in place (``ReduceSum.combine``) by max, from a float32 number, not ``-inf``:
+    # the first rescale under it is ``exp(start - m)``, which has to be 0 and not NaN.
     combine = "max"
     carry_init = NEG_FLT_MAX
 

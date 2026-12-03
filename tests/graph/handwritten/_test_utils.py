@@ -15,7 +15,7 @@ from tests.graph.handwritten.handwritten_schedules import ensure_main_graph_thre
 
 # Scratch parameter-name suffixes emitted by the fused split-k codegen: the split
 # kernel writes ``<base>_split`` and the combine kernel reads ``<base>_combine``,
-# but both name the SAME physical partial buffer (see codegen ``_get_partial_name``).
+# but both name the SAME physical partial buffer (see codegen ``partial_name``).
 _SCRATCH_SUFFIXES = ("_split", "_combine")
 
 

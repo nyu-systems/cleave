@@ -1,8 +1,8 @@
 """Demo CLI: ``cleave.examples.main(fn_or_factory, shapes=..., ...)`` turns a demo into a script.
 
 Flags: one per shape dim (traced functions) or per factory keyword (Program factories), plus
-``--preset --topk --split DIM:f1,f2 --max-ops --fusion --warmup --iters --max-parallel
---no-cache --save DIR -v --json``.
+``--preset --topk --split DIM:f1,f2 --max-ops --warmup --iters --max-parallel --no-cache
+--save DIR -v --json``.
 
 Keyword defaults reach the stage configs by field name; ``tolerance=cl.Tolerance(rtol=...)`` is
 the one every demo must give: candidates are validated at the operator's declared bound and
@@ -27,7 +27,7 @@ _FIELDS = {cls: set(cls.__dataclass_fields__) - {"cache", "split"}
            for cls in (SuperoptConfig, ScheduleConfig, EvalConfig)}
 
 
-_RESERVED = {"preset", "topk", "split", "max_ops", "fusion", "warmup", "iters", "max_parallel",
+_RESERVED = {"preset", "topk", "split", "max_ops", "warmup", "iters", "max_parallel",
              "no_cache", "save", "verbose", "json"}
 
 
@@ -100,7 +100,6 @@ def _parser(fn, traced, shapes, factory_params, presets, doc):
     c.add_argument("--split", action="append", default=None, metavar="DIM:F1,F2",
                    help="split dim and split-K factors (repeatable); 'none' disables")
     c.add_argument("--max-ops", dest="max_ops", type=int, default=None)
-    c.add_argument("--fusion", choices=("auto", "force", "off"), default=None)
     c.add_argument("--warmup", type=int, default=None)
     c.add_argument("--iters", type=int, default=None)
     c.add_argument("--max-parallel", dest="max_parallel", type=int, default=None)
@@ -152,8 +151,8 @@ def main(fn_or_factory, shapes: dict | None = None, dtype=None, presets: dict | 
     preset_name = args.preset or "default"
     merged = dict(defaults)
     merged.update((presets or {}).get(preset_name, {}))
-    flags = {k: getattr(args, k) for k in ("topk", "max_ops", "fusion", "warmup", "iters",
-                                          "max_parallel") if getattr(args, k) is not None}
+    flags = {k: getattr(args, k) for k in ("topk", "max_ops", "warmup", "iters", "max_parallel")
+             if getattr(args, k) is not None}
     merged.update(flags)
     if traced:
         sizes = {**shapes, **{k: v for k, v in merged.items() if k in shapes}}

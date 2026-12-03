@@ -132,7 +132,7 @@ WHOLE_SPLIT_RSTEP = {
 def test_nodes_that_feed_only_a_sibling_output_depend_on_the_launch_axes():
     graph = mha_split_partial_graph(*WHOLE_SPLIT_DIMS)
     outputs = {n.name: n for n in graph.nodes if isinstance(n, OutputNode)}
-    rowsum, value = outputs["OutputNode_0"], outputs["OutputNode_1"]
+    value = outputs["OutputNode_1"]
     assert tiling._select_canonical_output_node(list(outputs.values())) is value
 
     alone = infer_output_axis_dependencies(value)

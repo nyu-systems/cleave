@@ -84,7 +84,6 @@ def test_demo_emits_recorded_search(monkeypatch, request, case):
     assert so.resolve_max_ops(program) == rec["max_ops"]
     assert sc.split_k == tuple(rec["split_k"])
     assert sc.topk == 1000
-    assert sc.fusion == ("force" if name == "qknorm" else "auto")
 
 
 def test_every_demo_has_a_case():
@@ -326,8 +325,8 @@ def test_search_qknorm_builds_no_split_and_its_docstring_quotes_why(monkeypatch,
     """demo/qknorm.py parses ``--split SKV`` and runs unsplit; its docstring quotes the
     reason no pair is built from the loop state. That is the refusal its graphs get: the
     flash form normalizes the queries on the way to the loop state from no split input
-    (P2), the traced order carries no update over the keys (P1, with the engine's reason for
-    its max, next to those of the norms' own conflicts).
+    (P2), a loop of the traced order over the keys has no repair (P1, with the engine's
+    reasons for the conflicts of that loop: its max, and the row sum under it).
     (Small shapes; the real search, no GPU.)"""
     from cleave import pipeline as P
     from cleave.core.errors import LoweringRejected
@@ -353,10 +352,12 @@ def test_search_qknorm_builds_no_split_and_its_docstring_quotes_why(monkeypatch,
     assert text == f"graph {flash}: split over SKV: {p2}"
     traced, text = why["div>matmul"]
     assert text.startswith(f"graph {traced}: split over SKV: {NO_UPDATE_RULE}: ")
-    # every conflict says why: the norms' sums of squares, which the score matmul contracts
-    # under (a norm is a mean: on a prefix, the prefix's), the max, and the row sum under it
+    # every conflict of the loop over the keys says why: the max, and the row sum under it.
+    # (4 reasons while lowering listed every pair of reductions: the norms' sums of squares,
+    # which the score matmul contracts under, are conflicts of a loop over the head dim, and
+    # the tiling that walks the keys does not show them.)
     reasons = text.split(f"{NO_UPDATE_RULE}: ", 1)[1].split("; ")
-    assert len(reasons) == 4 and sum(r.startswith("reduce_max_") for r in reasons) == 1
+    assert len(reasons) == 2 and sum(r.startswith("reduce_max_") for r in reasons) == 1
     assert all(": no update of " in r for r in reasons), reasons
 
 
