@@ -33,6 +33,8 @@ class TilelangCodeGen(KernelEmitter, SplitEmitter, OperandResolver, MacroEmitter
         self.pass_code = ""
         # (tier, fragment name) -> the shared buffer that fragment's slice was loaded through
         self._loaded_through = {}
+        # id(loop graph) -> the clears of its accumulators, emitted on its first iteration
+        self._clear_on_first = {}
         self._reset_macros()
 
     def gen(self, graph: Graph | Sequence[Graph]):

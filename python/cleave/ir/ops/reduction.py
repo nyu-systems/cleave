@@ -248,7 +248,7 @@ class ReduceSum(ComputeOpNode):
       front only, since for one built from the end it stays the built axis.
     """
 
-    _macro_attrs = ("axis", "axis_arg", "dtype")
+    _macro_attrs = ("axis", "axis_arg", "dtype", "unit_step")
     kind = "reduction"  # macro-name stem, pinned: generated kernels keep it
     _tl_reduce = "T.reduce_sum"
     # Fill value of a loop accumulator before its first iteration (None: T.clear).
@@ -261,6 +261,13 @@ class ReduceSum(ComputeOpNode):
     # a float32 number otherwise).
     combine = "add"
     carry_init = None
+    # Set by the tiler (``schedule.tiling._rebase_reduction_axis``) where a loop hands the
+    # node one element of a reduced *batch* axis per step (OPM's sum over c of
+    # ``(a @ b) @ w``): the stored slice has no such axis, input and result tiles have the
+    # same shape, and the loop itself is the fold. Emitted as an elementwise add (max).
+    # The rank of that stored tile; 0: not such a step.
+    unit_step = 0
+    _unit_fold = "B[{i}] + A[{i}]"
 
     @staticmethod
     def _te_reduce(expr, axis):
@@ -376,6 +383,8 @@ class ReduceSum(ComputeOpNode):
         # TODO: improve memory flow (to support smem or gmem output)
         a_scope, b_scope = kwargs["mem_scope"]
         assert b_scope == "r", "ReduceSum only support register accumulation."
+        if self.unit_step:
+            return self._gen_unit_step_macro(a_scope, **kwargs)
 
         macro_str = f"""\
         @T.macro
@@ -390,8 +399,23 @@ class ReduceSum(ComputeOpNode):
 
         return self._format_code(macro_str)
 
+    def _gen_unit_step_macro(self, a_scope, **kwargs) -> str:
+        idx = ", ".join(f"i{d}" for d in range(self.unit_step))
+        fold = f"A_ptr[{idx}]" if kwargs["clear"] else self._unit_fold.format(i=idx).replace(
+            "A[", "A_ptr[")
+        macro_str = f"""\
+        @T.macro
+        def {self.get_macro_name(**kwargs)}(A, B):
+            {f"A_ptr = T.alloc_fragment(A.shape, '{self.dtype}')" if a_scope in ("g", "s") else ""}
+            {"T.copy(A, A_ptr)" if a_scope in ("g", "s") else ""}
+            {"A_ptr = A" if a_scope == "r" else ""}
+            for {idx} in T.Parallel(*B.shape):
+                B[{idx}] = {fold}"""
+        return self._format_code(macro_str)
+
     def get_macro_name(self, **kwargs) -> str:
         func_name = f"ukernel_{self.kind}_axis{self.axis}_{kwargs['mem_scope']}"
+        func_name += f"_unit{self.unit_step}" if self.unit_step else ""
         func_name += "_clear" if kwargs["clear"] else ""
         return func_name
 
@@ -402,6 +426,7 @@ class ReduceMax(ReduceSum):
     kind = "reduce_max"
     _tl_reduce = "T.reduce_max"
     accum_init = -float("inf")
+    _unit_fold = "T.max(B[{i}], A[{i}])"
     # Folded in place (``ReduceSum.combine``) by max, from a float32 number, not ``-inf``:
     # the first rescale under it is ``exp(start - m)``, which has to be 0 and not NaN.
     combine = "max"
