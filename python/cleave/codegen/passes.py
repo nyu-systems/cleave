@@ -153,9 +153,19 @@ def annotate_tinfo(graph: Graph, is_main: bool = False) -> Graph:
 
     for node in find_topo_sort(graph.nodes):
         if isinstance(node, (PlaceHolderNode, OutputNode)):
+            # A tensor only a nested loop reads is handed to it as it is: that loop loads
+            # its own slice each iteration (``a[c]`` over S inside the loop over c), where
+            # staging the whole of it here would hold every slice at once. One this loop
+            # reads whole every iteration (``b``, the same for every c) is staged as
+            # usual: its caller loads it once, in front of the loop, and the nested loop
+            # reads its slices from there instead of loading them again for every c.
+            tmap = graph.tmap.get(node)
+            invariant = tmap is not None and tuple(tmap.shape) == tuple(tmap.tile_size)
+            only_loops = isinstance(node, PlaceHolderNode) and node.outputs and not invariant and all(
+                isinstance(e.dst_node, GraphNode) for e in node.outputs)
             graph.tinfo_map[node] = (
                 node.name,
-                "g" if is_main else (
+                "g" if is_main or only_loops else (
                     "r" if len(node.outputs) > 1 and not _read_transposed_by_gemm(node) else "s"
                 ),
             )
@@ -647,6 +657,14 @@ def propagate_tc_layout(node, node_to_graph, graph_to_owner):
     def mark_tc(cur_node):
         cur_graph = get_graph(cur_node)
         if cur_graph is None:
+            return
+        if (isinstance(cur_node, PlaceHolderNode) and cur_node.outputs
+                and cur_graph.tinfo_map.get(cur_node, (None, "g"))[-1] != "g"
+                and all(isinstance(e.dst_node, GraphNode) for e in cur_node.outputs)):
+            # Staged whole for a nested loop that reads slices of it (``b`` over S inside
+            # the loop over c): a swizzle laid over the whole buffer does not fit the
+            # slices ("InputShape() = (1024, 32) shape = (32, 32)"). TileLang picks the
+            # layout from the gemm that reads the slices.
             return
         if not isinstance(cur_node, (PlaceHolderNode, OutputNode)):
             scope = cur_graph.tinfo_map.get(cur_node, (None, None))[-1]

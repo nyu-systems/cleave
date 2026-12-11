@@ -50,6 +50,7 @@ _MARKERS = {
         "tests/graph/apply_tiling/test_carried_loop_gpu.py::test_gpu_",
         "tests/graph/apply_tiling/test_carried_loop_regressions.py::test_search_",
         "tests/graph/apply_tiling/test_carried_loop_split.py::test_search_",
+        "tests/graph/apply_tiling/test_batch_axis_reduce.py::test_search_",
         "tests/runtime/test_explicit_softmax_inputs.py::test_search_",
         "tests/lower/test_broadcast_axis.py::test_search_",
         "tests/pipeline_api/test_bind_inputs.py::test_search_",

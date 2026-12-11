@@ -670,10 +670,17 @@ def _rebase_reduction_axis(node: ReduceSum, tile):
     axis = node.flat_axis
     node.axis, node.axis_arg = axis, node.flat_axis_arg
     node.stored_axis = axis
+    node.unit_step = 0
     if tile is None or len(tile) != len(node.dims) or _is_unit(tile[axis]):
         # A unit extent on the reduced axis itself (a loop that walks the axis one
         # element at a time) leaves the stored tile without that axis: there is no
-        # ``dim`` to give, and such a tiling does not compile.
+        # ``dim`` to give. Over a batch axis that is the loop folding one slice per step
+        # (a sum over c of ``(a @ b) @ w``, c a batch axis of both matmuls): the node
+        # folds its slice in elementwise (``ReduceSum.unit_step``). Over any other axis
+        # such a tiling does not compile (``refuse_unit_extents``).
+        if tile is not None and len(tile) == len(node.dims) and _reduces_batch_axis(node):
+            kept = sum(1 for d, extent in enumerate(tile) if d != axis and not _is_unit(extent))
+            node.unit_step = max(1, kept)
         return
     # Where the axis sits in the stored tile, whichever end it was named from.
     node.stored_axis = sum(1 for extent in tile[:axis] if not _is_unit(extent))
@@ -681,6 +688,21 @@ def _rebase_reduction_axis(node: ReduceSum, tile):
         node.axis_arg = -1 - sum(1 for extent in tile[axis + 1 :] if not _is_unit(extent))
     else:
         node.axis = node.axis_arg = node.stored_axis
+
+
+def _reduces_batch_axis(node: ReduceSum) -> bool:
+    """Whether ``node`` sums over a batch axis of a matmul computed in the same kernel.
+
+    Only then is the reduce loop over that axis this op's own (``a[c] @ b @ w[c]`` summed
+    over ``c``). A sum over the split axis of partials read from global memory is a
+    split combine, which keeps its own steps and refusals.
+    """
+    flags = (node.input_is_batch_dim or [None])[0]
+    if not (flags and len(flags) == len(node.dims) and flags[node.flat_axis]):
+        return False
+    from ..ir.ops import Matmul
+
+    return bool(node.inputs) and isinstance(node.inputs[0].src_node, Matmul)
 
 
 def _tile_over_dims(node: ReduceSum, tile) -> Optional[list]:
@@ -1137,8 +1159,28 @@ def _pipeline_one_loop(main: Graph, tile_map: dict, itile_map: dict, top_bind_no
         return size % _TRANSFER_ALIGNMENT_BYTES != 0 and not (
             len(shape) == len(step) and _is_one_run(step, shape))
 
+    tiers = graph_tiers(main)
+    if any(owner is not None and any(isinstance(n, GraphNode) for n in tier.nodes)
+           for tier, owner in tiers):
+        # Nested loops (the loop over S inside the loop over c): the outer loop lowers as
+        # a plain loop and the inner one goes through the checks below like any other.
+        # With both pipelined the vendored TileLang keeps only the last c's term (measured
+        # on an H200). The outer loop's accumulator is cleared on its first iteration
+        # (codegen ``_emit_subgraph``): cleared in front of it, TileLang's warp
+        # specialization moves the clear into its body and the sum restarts every c.
+        # An inner loop whose matmul reads its A operand transposed stays plain too: pipelined
+        # inside the plain outer loop it gave wrong numbers (5% of the output of one N=384
+        # OPM plan, 0.2% of a small one, and a third that failed in one run and passed in
+        # the next; measured on an H200, right with the inner loop serial).
+        from ..ir.ops import Matmul
+        for tier, owner in tiers:
+            if owner is None:
+                continue
+            if any(isinstance(n, GraphNode) for n in tier.nodes) or any(
+                    isinstance(n, Matmul) and n.transpose_A for n in tier.nodes):
+                tier.loop_kind = "serial"
     pipelined = False
-    for tier, owner in graph_tiers(main):
+    for tier, owner in tiers:
         if owner is None or tier.loop_kind != "pipelined":
             continue
         slices = list(slices_loaded(tier))
@@ -1220,6 +1262,8 @@ def refuse_unit_extents(main: Graph) -> None:
     for tier, _ in graph_tiers(main):
         for node in tier.nodes:
             if isinstance(node, ReduceSum) and len(node.inputs) == 1:
+                if node.unit_step:
+                    continue  # folds one slice of a batch axis per step, elementwise
                 it = _operand_tile(tier, node.inputs[0])
                 if it is None:
                     continue
@@ -1679,6 +1723,62 @@ def _carried_by_name(cand, flat_graph) -> dict:
     return carried
 
 
+def _batch_reduce_loop_holding(node, main: Graph, rstep_map) -> Optional[GraphNode]:
+    """The loop of a sum over a batch axis that ``node`` was put in, when ``node`` is a
+    matmul stepped below its extent there: ``a[c] @ b`` over S inside the loop over ``c``.
+
+    Such a matmul gets a loop of its own one tier down (``_nest_loop``) instead of being
+    computed over its whole axis in every iteration of the outer loop, where the slice
+    of ``a[c]`` it reads (all of S) does not fit in shared memory at real sizes.
+    """
+    from ..ir.ops import Matmul
+
+    if not isinstance(node, Matmul) or not node.raxis or node not in rstep_map:
+        return None
+    if _get_rstep_for_axis(node, rstep_map[node]) >= node.raxis[0].dom.extent:
+        return None
+    for gnode in main.nodes:
+        if not isinstance(gnode, GraphNode) or node not in gnode.graph.nodes:
+            continue
+        accum = gnode.graph.accum_nodes[0] if gnode.graph.accum_nodes else None
+        if isinstance(accum, ReduceSum) and _reduces_batch_axis(accum):
+            return gnode
+    return None
+
+
+def _nest_loop(node, parent: GraphNode, rstep_map, outer_tiles, inner_tiles,
+               node_to_graph, graphs, graph_to_node, top_bind_node):
+    """Loop ``node`` (and its ancestors in ``parent``'s tier) over its own reduction axis,
+    as a tier inside ``parent``'s loop.
+
+    ``outer_tiles`` are the tiles ``parent``'s tier hands each iteration (the axis of
+    ``node`` whole); ``inner_tiles`` the ones each iteration of the new loop reads.
+    """
+    tier = parent.graph
+    ops = [n for n in tier.nodes if isinstance(n, ComputeOpNode) and not isinstance(n, GraphNode)]
+    inner_ops = [node] + get_op_ancestors(node, ops)
+    step = int(_get_rstep_for_axis(node, rstep_map[node]))
+    extent = int(node.raxis[0].dom.extent)
+    if extent % step:
+        raise ScheduleRejected(
+            f"{node.name}: its reduction over {extent} elements is stepped by {step}, "
+            "which does not divide it; the last tile of a reduction is not padded")
+    inner = Graph(nodes=gather_all_nodes(*inner_ops, descending=False))
+    inner.extent = extent // step
+    gnode = GraphNode(name=f"GraphNode_{node.name}", graph=inner)
+    graphs[f"inner_graph_{node.name}"] = inner
+    graph_to_node[f"inner_graph_{node.name}"] = gnode
+    # The tier is addressed by its owner's name in ``node_to_graph``.
+    graphs[parent.name] = tier
+    tier.nodes.append(gnode)
+    node_to_graph[gnode.name] = parent.name
+    assign_tensor_map(gnode, outer_tiles, inner_tiles, node_to_graph, graphs,
+                      top_bind_node, parent.name)
+    _normalize_inner_reduction_axes(gnode, inner_tiles)
+    tier.nodes = [n for n in tier.nodes if n not in inner.nodes]
+    return gnode
+
+
 def apply_tiling(cand: List) -> List[Graph]:
     # accumulation context per output-feeding node name (empty: every output intra)
     accumulation = {
@@ -1746,6 +1846,7 @@ def apply_tiling(cand: List) -> List[Graph]:
     # serialization (avoid mutation node issues)
     tile_map = {k.name: v for k, v in cand.tile_map.items()}
     itile_map = {k.name: v for k, v in cand.itile_map.items()}
+    step_tiles = dict(itile_map)  # before pinning: what a nested loop steps by
     itile_map = _pin_absorbed_reduction_axes(
         cand.flat_graph, cand.rstep_map, tile_map, itile_map, carried
     )
@@ -1787,6 +1888,11 @@ def apply_tiling(cand: List) -> List[Graph]:
             and node in cand.rstep_map
             and _get_rstep_for_axis(node, cand.rstep_map[node]) < node.raxis[0].dom.extent
         ):
+            holder = _batch_reduce_loop_holding(node, graphs["main"], cand.rstep_map)
+            if holder is not None:
+                _nest_loop(node, holder, cand.rstep_map, itile_map, step_tiles,
+                           node_to_graph, graphs, graph_to_node, top_bind_node)
+                continue
             # check if we can merge with an existing inner graph
             found_compatible_graph = False
             for gnode in graphs["main"].nodes:

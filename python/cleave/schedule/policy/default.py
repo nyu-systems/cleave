@@ -23,6 +23,7 @@ from ..conflicts import loops_under as conflict_loops
 from ..conflicts import record as record_ask
 from ..conflicts import unresolved as unresolved_asks
 from ..tiling import (
+    _reduces_batch_axis,
     absorbed_axis_conflict,
     absorbed_reductions,
     reduction_ancestors,
@@ -368,6 +369,10 @@ class DefaultPolicy:
     def _propagate_inputs_full_rank(self, node, tile, rstep=None):
         if rstep is None:
             rstep = {}
+        if isinstance(node, Matmul):
+            direct = self._propagate_matmul_inputs_by_batch_axis(node, tile, rstep)
+            if direct is not None:
+                return direct
         compensated_shapes = self._propagate_inputs_from_output_rank_collapse(
             node, tile, rstep
         )
@@ -387,6 +392,53 @@ class DefaultPolicy:
         return self._merge_input_shape_recovery(
             node, raw_base_shapes, base_shapes, recovery_candidates
         )
+
+    @staticmethod
+    def _propagate_matmul_inputs_by_batch_axis(node, tile, rstep):
+        """The operand tiles of a batched matmul whose batch tile is not one run of its
+        fused batch index, read off the batch axes one by one; else ``None``.
+
+        The matmul's stage fuses its batch axes into one index, and the stage-rank path
+        (``_compress_tile_to_stage_rank``) multiplies their tiles into one extent. That is
+        a box of the batch axes only while every axis behind the first one with a tile
+        above 1 is held whole. A sum over a leading batch axis (OPM's sum over c of
+        ``(a @ b) @ w``, batch axes (c, j)) holds c whole and walks j: tile (32, 1) fused
+        to 32 was read back as one c and 32 j, and the operands were tiled on the wrong
+        axes. Each operand's batch axis is its output axis, or 1 where it broadcasts."""
+        nb = node.n_batch_dims
+        if nb < 2 or len(tile) != nb + 2:
+            return None
+        batch_tile = [int(t) for t in tile[:nb]]
+        batch_shape = [int(d) for d in node.batch_dims]
+        first = next((i for i, t in enumerate(batch_tile) if t > 1), None)
+        if first is None or all(
+            t == d for t, d in zip(batch_tile[first + 1:], batch_shape[first + 1:])
+        ):
+            return None  # one run: the stage-rank path reads it right
+        k_tile = int(node.K)
+        if node.raxis:
+            k_tile = int(rstep.get(node.raxis[0].var.name, k_tile))
+
+        def operand_batch(input_batch_dims):
+            mapped = []
+            for t, out_dim, in_dim in zip(batch_tile, batch_shape, input_batch_dims):
+                in_dim = int(in_dim)
+                if in_dim == out_dim:
+                    mapped.append(t)
+                elif in_dim == 1:
+                    mapped.append(1)
+                else:
+                    return None  # a partial broadcast: left to the general path
+            return mapped
+
+        a_batch = operand_batch(node.input_batch_dims_A)
+        b_batch = operand_batch(node.input_batch_dims_B)
+        if a_batch is None or b_batch is None:
+            return None
+        m_tile, n_tile = int(tile[nb]), int(tile[nb + 1])
+        a = a_batch + ([k_tile, m_tile] if node.transpose_A else [m_tile, k_tile])
+        b = b_batch + ([n_tile, k_tile] if node.transpose_B else [k_tile, n_tile])
+        return [a, b]
 
     def _has_input_rank_drop(self, node, input_shapes):
         for i, edge in enumerate(node.inputs):
@@ -581,6 +633,12 @@ class DefaultPolicy:
         full_extent_axes = self._full_extent_reduction_axis_ids.get(node, set())
         results = {}
         for ax_id, k_iter in enumerate(node.raxis):
+            if isinstance(node, ReduceSum) and _reduces_batch_axis(node):
+                # A batch axis is looped one slice per step: a block holds one element
+                # of every batch axis, so a step of more would leave the ops under the
+                # loop (a matmul) a tile of one rank too many.
+                results[k_iter.var.name] = [1]
+                continue
             if ax_id in full_extent_axes:
                 # Overlaps an ancestor reduction (see __init__): must stay full so
                 # the fused reduction is computed over the whole axis.

@@ -31,6 +31,17 @@ def _bind_node(graph, arg, is_main):
     return arg
 
 
+def _region_of_shared(graph, arg, tmap, is_main) -> bool:
+    """Whether ``arg`` reaches this loop's iterations as a slice of a buffer the caller
+    staged in shared memory (``b``, loaded once in front of the loop over c, sliced by the
+    loop over S inside it). Such a slice is handed down as a region of that buffer,
+    through an untyped parameter: a view declared as a buffer of its own gets a layout
+    of its own, which TileLang cannot reconcile with the whole buffer's ("InputShape() =
+    (32, 32) shape = (1024, 32)"), and a typed parameter would take the whole buffer."""
+    return (not is_main and tmap.shape != tmap.tile_size
+            and graph.tinfo_map.get(arg, (None, None))[1] == "s")
+
+
 def _tile_slices(offset, tile_size):
     """``o : o + ts`` per axis, and the unit axes to squeeze (all but one if every one is)."""
     slices = [f"{o} : {o} + {ts}" for o, ts in zip(offset, tile_size)]
@@ -364,14 +375,16 @@ class KernelEmitter:
                 kwargs.append(f"{tname}={tname}")
                 continue
             s, squeeze_dims = _tile_slices(offset, tmap.tile_size)
-            if bind_node in region_args or arg in region_args:
+            from_shared = _region_of_shared(graph, arg, tmap, is_main)
+            if bind_node in region_args or arg in region_args or from_shared:
                 # A BufferRegion drops a unit rank with a scalar subscript, keeping
                 # tilelang's own view of the buffer so it can predicate/bulk-copy.
                 subs = [
                     r if i not in squeeze_dims else o
                     for i, (o, r) in enumerate(zip(offset, s))
                 ]
-                kwargs.append(f"{arg.name}={arg_name}[{', '.join(subs)}]")
+                key = graph.tinfo_map[bind_node][0] if from_shared else arg.name
+                kwargs.append(f"{key}={arg_name}[{', '.join(subs)}]")
             else:
                 kwargs.append(
                     f"{arg.name}=_S({arg_name}[{', '.join(s)}], squeeze_dim={squeeze_dims})"
@@ -462,6 +475,12 @@ class KernelEmitter:
         call = f"{qualify_name(name, name_prefix)}_iter({''.join(k + ', ' for k in kwargs)})\n"
 
         with body.indented():
+            clears = self._clear_on_first.get(id(graph), [])
+            if clears:
+                body.line("if i0 == 0:")
+                with body.indented():
+                    for clear in clears:
+                        body.line(clear)
             if is_main:
                 body.block(self._emit_prologue(graph, it, name_prefix, arg_name_map))
                 if graph.block_guard is not None:
@@ -493,6 +512,11 @@ class KernelEmitter:
             tile_size = kept_extents(tmap.tile_size) or [1]
             # A full-shape tile was copied in by the caller under the bound node's name.
             arg_name = bind_node.name if tmap.shape == tmap.tile_size else arg.name
+            if _region_of_shared(graph, arg, tmap, is_main_iter):
+                # Untyped, under the name the body reads it by: a typed parameter, or an
+                # alias assigned in the body, would take the region's whole buffer.
+                params.append(graph.tinfo_map[bind_node][0])
+                continue
             params.append(
                 f"{arg_name}: {gen_tensor_type(tile_size, _arg_dtype(graph, arg, is_main_iter))}"
             )
@@ -621,8 +645,10 @@ class KernelEmitter:
         tmap = graph.tmap[node]
         tname, scope = graph.tinfo_map[node]
         src_name, src_scope = graph.tinfo_map[graph.binding[node.name]]
-        # A full-shape tile was already loaded by the caller.
-        if tmap.shape == tmap.tile_size:
+        # A full-shape tile was already loaded by the caller; a region of a shared buffer
+        # arrives under this node's own name (``_region_of_shared``).
+        if tmap.shape == tmap.tile_size or _region_of_shared(
+                graph, graph.binding[node.name], tmap, False):
             return
         same_level = scope == src_scope
         if not same_level:
@@ -701,8 +727,26 @@ class KernelEmitter:
 
     def _emit_subgraph(self, graph, node, buf, is_main_iter, name_prefix):
         sub = node.graph
-        self.gen_graph(sub, node.name, is_main=False, name_prefix=name_prefix)
         inter = inter_nodes(sub)
+        # A loop with a loop inside clears its accumulators on its own first iteration,
+        # not in front of it: when the inner loop is a warp-specialized ``T.Pipelined``,
+        # the vendored TileLang moves a clear in front of the outer loop into the outer
+        # loop's body (read in the generated CUDA), so every iteration restarted the sum
+        # and the output was the last iteration's term alone (measured on an H200).
+        # Only a plain outer loop (``_pipeline_one_loop`` makes the outer one of nested
+        # loops serial); a hand-built pipelined one keeps the clear in front of it.
+        nested = sub.loop_kind == "serial" and any(isinstance(n, GraphNode) for n in sub.nodes)
+        clears = []
+        for accum_node in sub.accum_nodes:
+            if accum_node in inter:
+                continue
+            tname = sub.tinfo_map[accum_node][0]
+            init = getattr(accum_node, "accum_init", None)
+            clears.append(f"T.clear({tname})" if init is None
+                          else f"T.fill({tname}, {const_literal(init)})")
+        if nested:
+            self._clear_on_first[id(sub)] = clears
+        self.gen_graph(sub, node.name, is_main=False, name_prefix=name_prefix)
         for accum_node in sub.accum_nodes:
             if accum_node in inter:
                 continue  # added straight into the output's global buffer
@@ -715,9 +759,10 @@ class KernelEmitter:
                     tname, sub.tmap[accum_node].tile_size, accum_node.out_dtype, scope
                 )
             )
-            init = getattr(accum_node, "accum_init", None)
-            buf.block(f"T.clear({tname})\n" if init is None
-                      else f"T.fill({tname}, {const_literal(init)})\n")
+            if not nested:
+                init = getattr(accum_node, "accum_init", None)
+                buf.block(f"T.clear({tname})\n" if init is None
+                          else f"T.fill({tname}, {const_literal(init)})\n")
         call_args = []
         for edge in node.inputs:
             if isinstance(edge.src_node, GraphNode):

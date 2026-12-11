@@ -234,7 +234,7 @@ EXTENTS = (
     "src_shape", "input_shape", "output_shape", "inner_extent", "factor",
     "input_batch_dims_A", "input_batch_dims_B",
     # storage / layout
-    "dtype", "resolve_operand_layout", "warp_policy", "stored_axis",
+    "dtype", "resolve_operand_layout", "warp_policy", "stored_axis", "unit_step",
 )
 KEY_VERSION = 2
 
