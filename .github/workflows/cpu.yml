@@ -20,7 +20,7 @@ env:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v7
         with:
@@ -61,4 +61,4 @@ jobs:
           key: ccache-${{ runner.os }}-${{ github.sha }}
 
       - name: Run tests
-        run: python -m pytest -m "not gpu and not slow" -n 2 -rs --durations=20
+        run: python -m pytest -m "not gpu and not slow" -n 1 -rs --durations=20
