@@ -19,6 +19,15 @@ env:
 
 jobs:
   test:
+    name: CPU tests (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: main
+            filter: not gpu and not slow
+          - name: slow
+            filter: not gpu and slow
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
@@ -55,10 +64,12 @@ jobs:
           ccache -s
 
       # Saved before the tests, so a failing test does not lose the build.
+      # Both jobs build the same thing; one save is enough.
       - uses: actions/cache/save@v6
+        if: matrix.name == 'main'
         with:
           path: ~/.cache/ccache
           key: ccache-${{ runner.os }}-${{ github.sha }}
 
       - name: Run tests
-        run: python -m pytest -m "not gpu and not slow" -n 1 -rs --durations=20
+        run: python -m pytest -m "${{ matrix.filter }}" -n 1 -rs --durations=20
