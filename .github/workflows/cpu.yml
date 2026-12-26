@@ -73,3 +73,27 @@ jobs:
 
       - name: Run tests
         run: python -m pytest -m "${{ matrix.filter }}" -n 1 -rs --durations=20
+
+  # The superoptimizer on its own: no TileLang, no CUDA.
+  cpp:
+    name: C++ tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build
+        run: |
+          git submodule update --init --depth 1 3rdparty/json
+          python -m pip install z3-solver==4.15.4
+          cmake -S . -B build/cpp -DBUILD_TESTS=ON -DPython3_EXECUTABLE="$(which python)"
+          cmake --build build/cpp --parallel 4
+
+      - name: Run tests
+        run: ctest --test-dir build/cpp --output-on-failure
