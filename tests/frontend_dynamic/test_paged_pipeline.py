@@ -38,7 +38,6 @@ def test_pinned_tiling_reproduces_expected(name):
     assert source == op.expected_kernel_path.read_text(encoding="utf-8")
 
 
-@pytest.mark.gpu
 @pytest.mark.search
 @pytest.mark.expected
 @pytest.mark.parametrize("preset", sorted(CASES))

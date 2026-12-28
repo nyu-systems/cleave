@@ -75,10 +75,13 @@ _MARKERS = {
         "tests/superoptimizer/python/search/",
     ),
 }
-# CPU-only files matched by a gpu prefix above.
+# CPU-only files and tests matched by a gpu prefix above (node-id prefixes too).
 _CPU_ONLY = (
     "tests/graph/handwritten/test_expected_codegen.py",
     "tests/reference/test_graph_executor_refs.py",
+    "tests/runtime/test_run_candidates.py::test_a_negative_tolerance_is_rejected",
+    "tests/runtime/test_run_candidates.py::test_worker_failures_are_classified",
+    "tests/schedule/end2end/test_absorbed_reduction.py::test_the_bound_holds",
 )
 
 
@@ -146,7 +149,7 @@ def pytest_collection_modifyitems(config, items):
         _, sep, tail = item.nodeid.partition("::")
         key = f"{rel}{sep}{tail}"
         for name, prefixes in _MARKERS.items():
-            if name == "gpu" and rel in _CPU_ONLY:
+            if name == "gpu" and key.startswith(_CPU_ONLY):
                 continue
             if key.startswith(prefixes):
                 item.add_marker(getattr(pytest.mark, name))
