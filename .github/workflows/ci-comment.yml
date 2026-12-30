@@ -1,0 +1,131 @@
+name: CI on comment
+
+# Commenting "/ci" on a pull request runs the CPU tests on it, merged with main.
+# Only people with write access to the repo can use it.
+# Read the diff first: the run executes the pull request's code.
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  start:
+    name: Start
+    if: >-
+      github.event.issue.pull_request &&
+      github.event.issue.state == 'open' &&
+      contains(fromJSON('["/ci", "/ci ", "/ci\n", "/ci\r\n"]'), github.event.comment.body)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      checks: write
+      contents: read
+      pull-requests: read
+    outputs:
+      checks: ${{ steps.checks.outputs.checks }}
+      merge: ${{ steps.merge.outputs.sha }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.issue.number }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      # "write" covers the maintain role, and "read" the triage role.
+      - name: Check that the commenter has write access
+        env:
+          COMMENTER: ${{ github.event.comment.user.login }}
+        run: |
+          access=$(gh api "repos/$REPO/collaborators/$COMMENTER/permission" --jq .permission)
+          case "$access" in
+            admin|write) echo "$COMMENTER has $access access." ;;
+            *) echo "::error::/ci needs write access; $COMMENTER has '$access'."; exit 1 ;;
+          esac
+
+      # This run belongs to main, so its results are posted on the pull request's
+      # commit by hand, under the names main's branch rule requires.
+      - name: Create the checks on the pull request
+        id: checks
+        run: |
+          head=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          checks='{}'
+          for name in "C++ tests" "CPU tests (main)" "CPU tests (slow)"; do
+            id=$(gh api "repos/$REPO/check-runs" -f name="$name" -f head_sha="$head" \
+              -f status=in_progress -f "output[title]=Started by /ci" \
+              -f "output[summary]=[Logs]($RUN_URL)" --jq .id)
+            checks=$(jq -c --arg name "$name" --arg id "$id" '.[$name] = $id' <<< "$checks")
+            echo "checks=$checks" >> "$GITHUB_OUTPUT"
+          done
+
+      # GitHub computes the merge in the background; wait until it is ready.
+      - name: Find the merge with main
+        id: merge
+        env:
+          HEAD: ${{ steps.checks.outputs.head }}
+        run: |
+          for _ in $(seq 30); do
+            pr=$(gh api "repos/$REPO/pulls/$PR")
+            if [ "$(jq -r .head.sha <<< "$pr")" != "$HEAD" ]; then
+              echo "::error::The pull request changed; comment /ci again."
+              exit 1
+            fi
+            case "$(jq -r .mergeable <<< "$pr")" in
+              true)
+                sha=$(jq -r .merge_commit_sha <<< "$pr")
+                parent=$(gh api "repos/$REPO/commits/$sha" --jq '.parents[1].sha')
+                if [ "$parent" = "$HEAD" ]; then
+                  echo "sha=$sha" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi ;;
+              false)
+                echo "::error::The pull request conflicts with main."
+                exit 1 ;;
+            esac
+            sleep 5
+          done
+          echo "::error::GitHub did not compute the merge with main."
+          exit 1
+
+  # Runs the pull request's code: read-only token, no secrets.
+  tests:
+    name: Tests
+    needs: start
+    permissions:
+      contents: read
+    uses: ./.github/workflows/cpu.yml
+    with:
+      ref: ${{ needs.start.outputs.merge }}
+
+  # Never checks out or runs the pull request's code.
+  report:
+    name: Report
+    needs: [start, tests]
+    if: always() && needs.start.outputs.checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      checks: write
+    steps:
+      - name: Post the results on the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CHECKS: ${{ needs.start.outputs.checks }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          jobs=$(gh api "repos/$REPO/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100")
+          jq -r 'to_entries[] | [.value, .key] | @tsv' <<< "$CHECKS" |
+          while IFS=$'\t' read -r id name; do
+            # Only a job that ran and passed counts as a success.
+            result=$(jq -r --arg name "Tests / $name" \
+              '[.jobs[] | select(.name == $name) | .conclusion][0] // "failure"
+               | if . == "success" or . == "cancelled" or . == "timed_out" then . else "failure" end' <<< "$jobs")
+            url=$(jq -r --arg name "Tests / $name" --arg run "$RUN_URL" \
+              '[.jobs[] | select(.name == $name) | .html_url][0] // $run' <<< "$jobs")
+            gh api -X PATCH "repos/$REPO/check-runs/$id" -f status=completed \
+              -f conclusion="$result" -f "output[title]=/ci: $result" \
+              -f "output[summary]=[Logs]($url)" --silent
+            echo "$name: $result"
+          done
