@@ -1,6 +1,7 @@
 name: CI on comment
 
 # Commenting "/ci" on a pull request runs the CPU tests on it, merged with main.
+# Only people with write access to the repo can use it.
 # Read the diff first: the run executes the pull request's code.
 on:
   issue_comment:
@@ -14,7 +15,6 @@ jobs:
     if: >-
       github.event.issue.pull_request &&
       github.event.issue.state == 'open' &&
-      github.event.comment.user.login == 'davidpissarra' &&
       contains(fromJSON('["/ci", "/ci ", "/ci\n", "/ci\r\n"]'), github.event.comment.body)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -31,6 +31,17 @@ jobs:
       PR: ${{ github.event.issue.number }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
+      # "write" covers the maintain role, and "read" the triage role.
+      - name: Check that the commenter has write access
+        env:
+          COMMENTER: ${{ github.event.comment.user.login }}
+        run: |
+          access=$(gh api "repos/$REPO/collaborators/$COMMENTER/permission" --jq .permission)
+          case "$access" in
+            admin|write) echo "$COMMENTER has $access access." ;;
+            *) echo "::error::/ci needs write access; $COMMENTER has '$access'."; exit 1 ;;
+          esac
+
       # This run belongs to main, so its results are posted on the pull request's
       # commit by hand, under the names main's branch rule requires.
       - name: Create the checks on the pull request
