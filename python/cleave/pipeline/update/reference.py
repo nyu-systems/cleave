@@ -65,10 +65,48 @@ def folds_to(combined, whole, magnitude, count: int) -> bool:
     tile, as the kernel carries it) is ``whole`` (its value over both, ``count`` elements of
     the looped dim), in floating point: within what float32 arithmetic on the same elements
     in another order or another tiling can differ by, ``(count + 1) * 2**-23 * magnitude()``
-    per element, ``magnitude()`` the sum of the absolute values of those elements. A value
-    that is not a running reduction of the looped dim misses by far more."""
+    per element, ``magnitude()`` the sum of the sizes of those elements (``rounding_sizes``:
+    of what was added up to compute them, however much of it cancelled). A value that is not
+    a running reduction of the looped dim misses by far more."""
     bound = (count + 1) * 2.0 ** -23 * magnitude()
     return bool(((combined.float() - whole.float()).abs() <= bound).all())
+
+
+def rounding_sizes(graph, env: dict) -> dict:
+    """Per node of ``graph``, the size its float32 rounding error is relative to: its
+    absolute value, or, where it adds terms, the sum of their sizes. A score ``q . k`` whose
+    products cancel is tiny, but rounded as its products are, and by how much depends on the
+    order the CPU's matmul adds them in (another one per instruction set and per extent)."""
+    import torch
+
+    from ...ir.graph_utils import find_topo_sort
+    from ...ir.ops import (Add, Div, Matmul, Max, Mul, PermuteView, ReduceMax, ReduceSum,
+                           SplitView, Sub)
+    from ...runtime.reference import REFERENCES
+
+    sizes = {}
+    for node in find_topo_sort(graph.nodes):
+        if node.name not in env:
+            continue  # an output
+        kind, value = type(node), env[node.name].float().abs()
+        names = [e.src_node.name for e in sorted(node.inputs, key=lambda e: e.dst_id)]
+        args = [sizes[k] for k in names]
+        const = getattr(node, "const", None)
+        if kind in (Add, Sub) and const is not None:
+            size = args[0] + abs(float(const))
+        elif kind is Sub:
+            size = REFERENCES[Sub](node, [args[0], -args[1]])
+        elif kind is Div and const is None:
+            size = REFERENCES[Div](node, [args[0], env[names[1]].abs()])
+        elif kind in (Matmul, ReduceSum, ReduceMax, Max, Add, Mul, SplitView, PermuteView) \
+                or (kind is Div and not node.const_on_left):
+            size = REFERENCES[kind](node, args)
+        else:
+            size = value
+        size = size.float().abs()
+        # a size can overflow a dtype the value itself fits: the value's own size then
+        sizes[node.name] = torch.where(torch.isfinite(size), torch.maximum(size, value), value)
+    return sizes
 
 
 def _node(graph, name):
@@ -259,15 +297,17 @@ class Flat:
         return {k: env[k].float() for k in (self.full, *self.accs)}
 
     def magnitude(self, inputs, start: int, length: int):
-        """Per element of the full-extent value: the sum of the absolute values of what it
-        reduces over ``[start, start + length)`` (float32; ``folds_to``). For a contraction,
-        of the products it sums."""
+        """Per element of the full-extent value: the sum of the sizes (``rounding_sizes``) of
+        what it reduces over ``[start, start + length)`` (float32; ``folds_to``). For a
+        contraction, of the products it sums."""
         from ...runtime.reference import REFERENCES
 
-        env, _ = values(self.graph(length), self.cut(inputs, start, length))
+        graph = self.graph(length)
+        env, _ = values(graph, self.cut(inputs, start, length))
+        sizes = rounding_sizes(graph, env)
         node = self.node(length, self.full)
         edges = sorted(node.inputs, key=lambda e: e.dst_id)
-        operands = [env[e.src_node.name].float().abs() for e in edges]
+        operands = [sizes[e.src_node.name] for e in edges]
         if hasattr(node, "axis"):
             return operands[0].sum(dim=node.axis).reshape(env[self.full].shape)
         return REFERENCES[type(node)](node, operands).float().reshape(env[self.full].shape)

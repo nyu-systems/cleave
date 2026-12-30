@@ -236,7 +236,10 @@ def test_constant_makes_every_logit_of_a_row_the_same(name):
     normal, constant = _inputs(graph, "normal"), _inputs(graph, "constant")
     for scores in _scores(graph, constant):
         scores = _whole_key_axis(name, scores)
-        assert (scores == scores[..., :1]).all(), "one logit per row, bit for bit"
+        # The keys are the same bit for bit; the CPU's matmul may still add the products of
+        # one column in another order than those of the next.
+        off = (scores - scores[..., :1]).abs().max()
+        assert off <= 2.0 ** -20 * scores.abs().max(), "one logit per row, up to rounding"
         assert scores[..., 0].unique().numel() > 1, "the rows still differ from each other"
     # only the keys are rewritten: every key is the first key
     changed = [i for i, (a, b) in enumerate(zip(normal, constant)) if not torch.equal(a, b)]
