@@ -164,6 +164,50 @@ def test_search_a_carried_value_is_held_to_float32_rounding(monkeypatch):
         assert rejected[0].replays["normal@32"].finite
 
 
+def test_search_a_score_that_cancels_is_held_to_the_rounding_of_its_products(monkeypatch):
+    """A CPU's matmul may add the products of a score in another order for a tile than for
+    the whole row (MKL does on AVX2, not on AVX-512). Where they cancel, the two scores
+    differ by more than the rounding of the score itself, and the rule is still right."""
+    from cleave.ir.ops import Matmul
+    from cleave.runtime import reference as runtime
+
+    d = mha_derivation()
+    (score,) = [n.name for n in d.kernel.graph(32).nodes
+                if type(n) is Matmul and n.name not in d.loops]
+    real = runtime.REFERENCES[Matmul]
+
+    def reordered(node, args):
+        if node.name != score:
+            return real(node, args)
+        a, b = (x.float() for x in args)  # (H, M, K), (H, N, K)
+        ks = range(node.K) if node.N == 32 else reversed(range(node.K))
+        out = torch.zeros(a.shape[0], node.M, node.N)
+        for k in ks:
+            out = out + a[:, :, None, k] * b[:, None, :, k]
+        return out
+
+    monkeypatch.setitem(runtime.REFERENCES, Matmul, reordered)
+    # one key throughout, and in each query a last coordinate that cancels the others
+    q, k, v = d.kernel.sample(32, 0, "constant")
+    k = k.clone()
+    k[..., -1] = 1.0
+    q = torch.cat([q[..., :-1], -(q.float() @ k.float().mT)[..., :1].to(q.dtype)
+                   + q[..., -1:]], dim=-1)
+    monkeypatch.setattr(d.kernel, "sample", lambda *a, **kw: [q, k, v])
+
+    t = d.kernel.tile
+    whole = d.kernel.state([q, k, v], 0, 32)[d.full]
+    tiled = torch.stack([d.kernel.state([q, k, v], p, t)[d.full]
+                         for p in range(0, 32, t)]).amax(0)
+    assert ((tiled - whole).abs() > 33 * 2.0 ** -23 * 32 * whole.abs()).any()
+    seen = replay(d.kernel, updates(d, CANONICAL), 32, "constant")
+    assert seen.same_value and seen.why == "", seen
+    # another value is still told apart
+    _replay_ops(monkeypatch)
+    wrong = replay(d.kernel, updates(d, CANONICAL, ("off", ("max", "a", "r"))), 32, "constant")
+    assert not wrong.same_value
+
+
 def test_search_no_rule_survives_a_wrong_carry(monkeypatch):
     """A full-extent value whose every update carries another value than the flat graph's:
     the engine has no repair, and says which check of the replay failed."""
