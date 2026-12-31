@@ -14,9 +14,11 @@ name: GPU check setup
 on:
   issue_comment:
     types: [created]
-  # Runs main's copy of this file, also for pull requests from forks.
-  pull_request_target:
-    types: [opened, reopened, synchronize]
+  # The CPU tests start on every new commit of a pull request, also from forks. This then
+  # runs main's copy of this file. GitHub blocks pull_request_target in public repos.
+  workflow_run:
+    workflows: [CPU tests]
+    types: [requested, completed]
   # Covers the pull requests that were already open when this file changes.
   push:
     branches: [main]
@@ -105,7 +107,6 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
-      PR: ${{ github.event.pull_request.number }}
       NOT_REQUESTED: Not requested. Comment /ci-gpu to run them
       NEW_COMMITS: New commits. Comment /ci-gpu to test them
     steps:
@@ -129,10 +130,7 @@ jobs:
               "false none"|"false $NEW_COMMITS") post success "$NOT_REQUESTED" ;;
             esac
           }
-          prs=$PR
-          if [ -z "$prs" ]; then
-            prs=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[].number')
-          fi
+          prs=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[].number')
           for pr in $prs; do
             settle
             # Again, in case someone commented in the meantime.
