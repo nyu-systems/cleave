@@ -1,4 +1,4 @@
-name: GPU tests on comment
+name: GPU check setup
 
 # Commenting "/ci-gpu" on a pull request asks for the GPU tests on it, merged with main.
 # Commenting "/ci-gpu-skip" takes that back; a reason may follow on the same line.
