@@ -133,7 +133,7 @@ targeted tests first:
 ```bash
 pytest tests/integration
 pytest tests/superoptimizer/python
-pytest -m "not gpu"   # markers: gpu, expected, search, slow
+pytest -m "not gpu"   # markers: gpu, gpu_part, expected, search, slow
 ```
 
 Generated code is pinned two ways: `tests/graph/handwritten/expected_kernels`

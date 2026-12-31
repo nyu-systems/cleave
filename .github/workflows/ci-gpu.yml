@@ -1,0 +1,140 @@
+name: GPU tests on comment
+
+# Commenting "/ci-gpu" on a pull request asks for the GPU tests on it, merged with main.
+# Commenting "/ci-gpu-skip" takes that back; a reason may follow on the same line.
+# Only people with write access to the repo can use them.
+# Read the diff before "/ci-gpu": the run executes the pull request's code.
+#
+# This only leaves a pending check on the pull request. A private runner looks for it every
+# few minutes, runs the tests, and turns the check into the result.
+#
+# main requires the check. It passes by itself until someone asks for the tests. From then
+# on they must pass on the latest commit, so a new push needs another "/ci-gpu". The label
+# "GPU tests required" remembers that.
+on:
+  issue_comment:
+    types: [created]
+  # Runs main's copy of this file, also for pull requests from forks.
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+  # Covers the pull requests that were already open when this file changes.
+  push:
+    branches: [main]
+    paths: [.github/workflows/ci-gpu.yml]
+
+permissions: {}
+
+# Nothing here checks out or runs the pull request's code.
+env:
+  CONTEXT: GPU tests
+  LABEL: GPU tests required
+
+jobs:
+  comment:
+    name: Request or skip GPU tests
+    if: >-
+      github.event_name == 'issue_comment' &&
+      github.event.issue.pull_request &&
+      github.event.issue.state == 'open' &&
+      (contains(fromJSON('["/ci-gpu", "/ci-gpu ", "/ci-gpu\n", "/ci-gpu\r\n"]'), github.event.comment.body) ||
+       startsWith(github.event.comment.body, '/ci-gpu-skip'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write # creates the label the first time
+      pull-requests: write
+      statuses: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.issue.number }}
+      COMMENT: ${{ github.event.comment.body }}
+      COMMENTER: ${{ github.event.comment.user.login }}
+    steps:
+      # "write" covers the maintain role, and "read" the triage role.
+      - name: Check that the commenter has write access
+        run: |
+          access=$(gh api "repos/$REPO/collaborators/$COMMENTER/permission" --jq .permission)
+          case "$access" in
+            admin|write) echo "$COMMENTER has $access access." ;;
+            *) echo "::error::This needs write access; $COMMENTER has '$access'."; exit 1 ;;
+          esac
+
+      # The runner matches the name of the check, "pending", and "Requested by".
+      - name: Leave the request on the pull request
+        if: ${{ !startsWith(github.event.comment.body, '/ci-gpu-skip') }}
+        run: |
+          if [ "$(gh api "repos/$REPO/pulls/$PR" --jq .base.ref)" != main ]; then
+            echo "::error::/ci-gpu only tests pull requests into main."
+            exit 1
+          fi
+          # The label first: a push from here on already finds the tests required.
+          gh api "repos/$REPO/issues/$PR/labels" -f "labels[]=$LABEL" --silent
+          head=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
+          gh api "repos/$REPO/statuses/$head" -f state=pending -f context="$CONTEXT" \
+            -f description="Requested by $COMMENTER" --silent
+
+      # The runner matches "Skipped by", and stops the run.
+      - name: Take the request back
+        if: ${{ startsWith(github.event.comment.body, '/ci-gpu-skip') }}
+        run: |
+          read -r command reason <<< "${COMMENT%%$'\n'*}" || true
+          reason=${reason%$'\r'}
+          if [ "${command%$'\r'}" != /ci-gpu-skip ]; then
+            echo "::error::Unknown command. Write /ci-gpu-skip, then a reason if you like."
+            exit 1
+          fi
+          text="Skipped by $COMMENTER${reason:+: $reason}"
+          pr=$(gh api "repos/$REPO/pulls/$PR")
+          if jq -e --arg label "$LABEL" 'any(.labels[]; .name == $label)' <<< "$pr" > /dev/null; then
+            gh api -X DELETE "repos/$REPO/issues/$PR/labels/${LABEL// /%20}" --silent
+          fi
+          head=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
+          gh api "repos/$REPO/statuses/$head" -f state=success -f context="$CONTEXT" \
+            -f description="${text:0:140}" --silent
+
+  default:
+    name: Set the check on new commits
+    if: github.event_name != 'issue_comment'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pull-requests: read
+      statuses: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      NOT_REQUESTED: Not requested. Comment /ci-gpu to run them
+      NEW_COMMITS: New commits. Comment /ci-gpu to test them
+    steps:
+      - name: Pass, or wait for the tests if they are required
+        run: |
+          set -o pipefail
+          post() {
+            gh api "repos/$REPO/statuses/$head" -f context="$CONTEXT" -f state="$1" -f description="$2" --silent
+            echo "#$pr at $head: $1, $2"
+          }
+          settle() {
+            info=$(gh api "repos/$REPO/pulls/$pr")
+            head=$(jq -r .head.sha <<< "$info")
+            required=$(jq --arg label "$LABEL" 'any(.labels[]; .name == $label)' <<< "$info")
+            now=$(gh api "repos/$REPO/commits/$head/status?per_page=100" |
+              jq -r --arg context "$CONTEXT" \
+                'first(.statuses[] | select(.context == $context) | .description) // "none"')
+            # Anything else is a request or a result for this very commit, and stays.
+            case "$required $now" in
+              "true none"|"true $NOT_REQUESTED"|"true Skipped by "*) post pending "$NEW_COMMITS" ;;
+              "false none"|"false $NEW_COMMITS") post success "$NOT_REQUESTED" ;;
+            esac
+          }
+          prs=$PR
+          if [ -z "$prs" ]; then
+            prs=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[].number')
+          fi
+          for pr in $prs; do
+            settle
+            # Again, in case someone commented in the meantime.
+            settle
+          done
