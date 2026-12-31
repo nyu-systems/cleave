@@ -16,7 +16,7 @@ import tvm
 from tvm import te
 
 from ..core.schema import KernelGraph, KGOp, KGTensor, parse_op_type
-from ..ir.graph import Boundary, Graph, OutputNode, PlaceHolderNode
+from ..ir.graph import Boundary, ComputeOpNode, Graph, OutputNode, PlaceHolderNode
 from ..ir.ops import (Add, Div, Exp, Matmul, ReduceMax, Mul, ReduceSum, RSqrt, Silu, SplitView,
                    Sqrt, Sub)
 from ..ir.ops.base import wire_input
@@ -671,10 +671,15 @@ def _reduction(cls) -> Rule:
         t, axis = op.inputs[0], op.axis
         shape = ctx.known_shape(t)
         value_axis = ctx.value_axis(idx, op, t)
+        # A computed input keeps the batch dims its producer declared (only added; a
+        # reduction over a batch dim keeps that dim non-batch, as before).
+        src = ctx.producer(t.guid)
+        flags = getattr(src, "is_batch_dim", None) if isinstance(src, ComputeOpNode) else None
         # Named by the pinned macro stem (cls.kind): node names reach generated kernels.
         node = cls(shape, axis=-1 if value_axis == len(shape) - 1 else value_axis,
                    name=f"{cls.kind}_{axis}_{idx}", dtype=ctx.in_dtype(t.guid),
-                   out_dtype=ctx.accum_dtype)
+                   out_dtype=ctx.accum_dtype,
+                   extra_batch_flags=list(flags) if flags else None)
         rank, axes, _ = ctx.kept_axes(t)
         for out in op.outputs:
             ctx.kept[out.guid] = (rank, axes[:node.axis] + axes[node.axis + 1:])
