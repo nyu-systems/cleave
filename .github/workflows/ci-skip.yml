@@ -1,0 +1,64 @@
+name: Skip CI on comment
+
+# Commenting "/ci-skip <reason>" on a pull request marks the checks main requires as
+# skipped, which lets it merge without them. The reason is shown on each check.
+# Only people with write access to the repo can use it.
+# It covers the pull request's current commit; a new push needs the checks again.
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  skip:
+    name: Skip the required checks
+    if: >-
+      github.event.issue.pull_request &&
+      github.event.issue.state == 'open' &&
+      startsWith(github.event.comment.body, '/ci-skip')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      checks: write
+      contents: read
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.issue.number }}
+      COMMENT: ${{ github.event.comment.body }}
+      COMMENT_URL: ${{ github.event.comment.html_url }}
+      COMMENTER: ${{ github.event.comment.user.login }}
+    steps:
+      # "write" covers the maintain role, and "read" the triage role.
+      - name: Check that the commenter has write access
+        run: |
+          access=$(gh api "repos/$REPO/collaborators/$COMMENTER/permission" --jq .permission)
+          case "$access" in
+            admin|write) echo "$COMMENTER has $access access." ;;
+            *) echo "::error::/ci-skip needs write access; $COMMENTER has '$access'."; exit 1 ;;
+          esac
+
+      # Never checks out or runs the pull request's code.
+      - name: Mark the checks as skipped
+        run: |
+          read -r command reason <<< "${COMMENT%%$'\n'*}" || true
+          reason=${reason%$'\r'}
+          if [ "${command%$'\r'}" != /ci-skip ] || [ -z "$reason" ]; then
+            echo "::error::Write the reason on the same line: /ci-skip <reason>"
+            exit 1
+          fi
+          pr=$(gh api "repos/$REPO/pulls/$PR")
+          if [ "$(jq -r .base.ref <<< "$pr")" != main ]; then
+            echo "::error::/ci-skip only covers pull requests into main."
+            exit 1
+          fi
+          head=$(jq -r .head.sha <<< "$pr")
+          for name in "C++ tests" "CPU tests (main)" "CPU tests (slow)"; do
+            gh api "repos/$REPO/check-runs" -f name="$name" -f head_sha="$head" \
+              -f status=completed -f conclusion=skipped \
+              -f "output[title]=Skipped by $COMMENTER" \
+              -f "output[summary]=[Reason]($COMMENT_URL): $reason" --silent
+            echo "$name: skipped on $head"
+          done
