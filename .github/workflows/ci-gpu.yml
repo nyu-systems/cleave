@@ -1,0 +1,53 @@
+name: GPU tests on comment
+
+# Commenting "/ci-gpu" on a pull request asks for the GPU tests on it, merged with main.
+# Only people with write access to the repo can use it.
+# Read the diff first: the run executes the pull request's code.
+#
+# This only leaves a pending check on the pull request. A private runner looks for it every
+# few minutes, runs the tests, and turns the check into the result.
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  request:
+    name: Request GPU tests
+    if: >-
+      github.event.issue.pull_request &&
+      github.event.issue.state == 'open' &&
+      contains(fromJSON('["/ci-gpu", "/ci-gpu ", "/ci-gpu\n", "/ci-gpu\r\n"]'), github.event.comment.body)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.issue.number }}
+      COMMENTER: ${{ github.event.comment.user.login }}
+    steps:
+      # "write" covers the maintain role, and "read" the triage role.
+      - name: Check that the commenter has write access
+        run: |
+          access=$(gh api "repos/$REPO/collaborators/$COMMENTER/permission" --jq .permission)
+          case "$access" in
+            admin|write) echo "$COMMENTER has $access access." ;;
+            *) echo "::error::/ci-gpu needs write access; $COMMENTER has '$access'."; exit 1 ;;
+          esac
+
+      # The runner matches the name of the check, "pending", and "Requested by".
+      - name: Leave the request on the pull request
+        run: |
+          pr=$(gh api "repos/$REPO/pulls/$PR")
+          if [ "$(jq -r .base.ref <<< "$pr")" != main ]; then
+            echo "::error::/ci-gpu only tests pull requests into main."
+            exit 1
+          fi
+          gh api "repos/$REPO/statuses/$(jq -r .head.sha <<< "$pr")" \
+            -f state=pending -f context="GPU tests" \
+            -f description="Requested by $COMMENTER" --silent
