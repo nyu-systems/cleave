@@ -1,7 +1,8 @@
 name: Skip CI on comment
 
-# Commenting "/ci-skip <reason>" on a pull request marks the checks main requires as
-# skipped, which lets it merge without them. The reason is shown on each check.
+# Commenting "/ci-skip" on a pull request marks the C++ and CPU checks main requires as
+# skipped, which lets it merge without them. A reason may follow on the same line, and is
+# shown on each check. For the GPU tests, see "/ci-gpu-skip".
 # Only people with write access to the repo can use it.
 # It covers the pull request's current commit; a new push needs the checks again.
 on:
@@ -45,8 +46,8 @@ jobs:
         run: |
           read -r command reason <<< "${COMMENT%%$'\n'*}" || true
           reason=${reason%$'\r'}
-          if [ "${command%$'\r'}" != /ci-skip ] || [ -z "$reason" ]; then
-            echo "::error::Write the reason on the same line: /ci-skip <reason>"
+          if [ "${command%$'\r'}" != /ci-skip ]; then
+            echo "::error::Unknown command. Write /ci-skip, then a reason if you like."
             exit 1
           fi
           pr=$(gh api "repos/$REPO/pulls/$PR")
@@ -59,6 +60,6 @@ jobs:
             gh api "repos/$REPO/check-runs" -f name="$name" -f head_sha="$head" \
               -f status=completed -f conclusion=skipped \
               -f "output[title]=Skipped by $COMMENTER" \
-              -f "output[summary]=[Reason]($COMMENT_URL): $reason" --silent
+              -f "output[summary]=[Comment]($COMMENT_URL)${reason:+: $reason}" --silent
             echo "$name: skipped on $head"
           done
