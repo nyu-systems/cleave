@@ -1,29 +1,41 @@
-name: Skip CI on comment
+name: CPU check setup
 
-# Commenting "/ci-skip" on a pull request marks the C++ and CPU checks main requires as
-# skipped, which lets it merge without them. A reason may follow on the same line, and is
-# shown on each check. For the GPU tests, see "/ci-gpu-skip".
+# Sets the "CPU tests" check that main requires. It follows the run of cpu.yml: C++ tests,
+# CPU tests (main) and CPU tests (slow) must all pass.
+#
+# Commenting "/ci-skip" on a pull request passes the check without them. A reason may follow
+# on the same line, and is shown on the check. For the GPU tests, see "/ci-gpu-skip".
 # Only people with write access to the repo can use it.
-# It covers the pull request's current commit; a new push needs the checks again.
+# It covers the pull request's current commit; a new push needs the tests again.
 on:
   issue_comment:
     types: [created]
+  # Runs main's copy of this file, also for pull requests from forks.
+  workflow_run:
+    workflows: [CPU tests]
+    types: [requested, completed]
 
 permissions: {}
 
+# Nothing here checks out or runs the pull request's code. This is a commit status and not a
+# check run, because a new status replaces the old one. ci-comment.yml sets it too.
+env:
+  CONTEXT: CPU tests
+
 jobs:
   skip:
-    name: Skip the required checks
+    name: Skip CPU tests
     if: >-
+      github.event_name == 'issue_comment' &&
       github.event.issue.pull_request &&
       github.event.issue.state == 'open' &&
       startsWith(github.event.comment.body, '/ci-skip')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      checks: write
       contents: read
       pull-requests: read
+      statuses: write
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
@@ -41,8 +53,8 @@ jobs:
             *) echo "::error::/ci-skip needs write access; $COMMENTER has '$access'."; exit 1 ;;
           esac
 
-      # Never checks out or runs the pull request's code.
-      - name: Mark the checks as skipped
+      # "Skipped by" keeps a later result from replacing this.
+      - name: Pass the check
         run: |
           read -r command reason <<< "${COMMENT%%$'\n'*}" || true
           reason=${reason%$'\r'}
@@ -55,11 +67,48 @@ jobs:
             echo "::error::/ci-skip only covers pull requests into main."
             exit 1
           fi
+          text="Skipped by $COMMENTER${reason:+: $reason}"
           head=$(jq -r .head.sha <<< "$pr")
-          for name in "C++ tests" "CPU tests (main)" "CPU tests (slow)"; do
-            gh api "repos/$REPO/check-runs" -f name="$name" -f head_sha="$head" \
-              -f status=completed -f conclusion=skipped \
-              -f "output[title]=Skipped by $COMMENTER" \
-              -f "output[summary]=[Comment]($COMMENT_URL)${reason:+: $reason}" --silent
-            echo "$name: skipped on $head"
-          done
+          gh api "repos/$REPO/statuses/$head" -f state=success -f context="$CONTEXT" \
+            -f description="${text:0:140}" -f target_url="$COMMENT_URL" --silent
+
+  report:
+    name: Report CPU tests
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      statuses: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      HEAD: ${{ github.event.workflow_run.head_sha }}
+      RUN: ${{ github.event.workflow_run.id }}
+      RUN_URL: ${{ github.event.workflow_run.html_url }}
+      RESULT: ${{ github.event.workflow_run.status }} ${{ github.event.workflow_run.conclusion }}
+    steps:
+      - name: Copy the state of the run to the check
+        run: |
+          set -o pipefail
+          # Reopening a pull request cancels the old run and starts a new one.
+          newest=$(gh api "repos/$REPO/actions/workflows/cpu.yml/runs?head_sha=$HEAD&event=pull_request&per_page=1" \
+            --jq '.workflow_runs[0].id // 0')
+          if [ "$newest" -gt "$RUN" ]; then
+            echo "Run $newest is newer."
+            exit 0
+          fi
+          case "$RESULT" in
+            "completed success") state=success text=Passed ;;
+            "completed action_required") state=pending text="Waiting for approval" ;;
+            "completed cancelled") state=failure text=Cancelled ;;
+            "completed "*) state=failure text=Failed ;;
+            *) state=pending text=Running ;;
+          esac
+          now=$(gh api "repos/$REPO/commits/$HEAD/status?per_page=100" |
+            jq -r --arg context "$CONTEXT" 'first(.statuses[] | select(.context == $context) | .description) // ""')
+          case "$now" in
+            "Skipped by "*) echo "$now"; exit 0 ;;
+          esac
+          gh api "repos/$REPO/statuses/$HEAD" -f state="$state" -f context="$CONTEXT" \
+            -f description="$text" -f target_url="$RUN_URL" --silent
